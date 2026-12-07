@@ -78,7 +78,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/keys"
           # Pa sekrete → çelësa të përkohshëm (Program ID të reja në çdo run, deployer pa fonde → airdrop).
           for pair in "deployer:DEPLOYER" "guard:GUARD" "demo:DEMO"; do
-            f="$RUNNER_TEMP/keys/${pair%%:*}.json"; v="${!pair##*:}"
+            var="${pair##*:}"; f="$RUNNER_TEMP/keys/${pair%%:*}.json"; v="${!var}"
             if [ -n "$v" ]; then printf '%s' "$v" > "$f"
             else solana-keygen new --no-bip39-passphrase -s -o "$f" >/dev/null; echo "::notice::Sekreti ${pair##*:} mungon: u krijua çelës i përkohshëm $(solana-keygen pubkey "$f")"; fi
           done
