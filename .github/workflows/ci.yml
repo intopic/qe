@@ -76,18 +76,27 @@ jobs:
         run: |
           umask 077
           mkdir -p "$RUNNER_TEMP/keys"
-          printf '%s' "$DEPLOYER" > "$RUNNER_TEMP/keys/deployer.json"
-          printf '%s' "$GUARD" > "$RUNNER_TEMP/keys/guard.json"
-          printf '%s' "$DEMO" > "$RUNNER_TEMP/keys/demo.json"
+          # Pa sekrete → çelësa të përkohshëm (Program ID të reja në çdo run, deployer pa fonde → airdrop).
+          for pair in "deployer:DEPLOYER" "guard:GUARD" "demo:DEMO"; do
+            f="$RUNNER_TEMP/keys/${pair%%:*}.json"; v="${!pair##*:}"
+            if [ -n "$v" ]; then printf '%s' "$v" > "$f"
+            else solana-keygen new --no-bip39-passphrase -s -o "$f" >/dev/null; echo "::notice::Sekreti ${pair##*:} mungon: u krijua çelës i përkohshëm $(solana-keygen pubkey "$f")"; fi
+          done
           solana config set -u devnet -k "$RUNNER_TEMP/keys/deployer.json"
           echo "GUARD_ID=$(solana-keygen pubkey "$RUNNER_TEMP/keys/guard.json")" >> "$GITHUB_ENV"
           echo "DEMO_ID=$(solana-keygen pubkey "$RUNNER_TEMP/keys/demo.json")" >> "$GITHUB_ENV"
       - name: Bilanci i deployer-it (airdrop nëse duhet)
         run: |
           echo "Deployer: $(solana address)"
-          BAL=$(solana balance --lamports | awk '{print $1}')
-          if [ "$BAL" -lt 1500000000 ]; then solana airdrop 2 || echo "::warning::Airdrop dështoi. Mbush $(solana address) te https://faucet.solana.com"; fi
+          for i in 1 2 3 4 5; do
+            [ "$(solana balance --lamports | awk '{print $1}')" -ge 1000000000 ] && break
+            solana airdrop 1 || sleep 15
+          done
           solana balance
+          if [ "$(solana balance --lamports | awk '{print $1}')" -lt 500000000 ]; then
+            echo "::error::Deployer $(solana address) ka më pak se 0.5 SOL dhe airdrop-i u refuzua. Mbusheni te https://faucet.solana.com dhe vendosni sekretin DEVNET_DEPLOYER_KEYPAIR."
+            exit 1
+          fi
       - name: Deploy programet
         run: |
           solana program deploy target/deploy/blink_state_guard.so --program-id "$RUNNER_TEMP/keys/guard.json"
