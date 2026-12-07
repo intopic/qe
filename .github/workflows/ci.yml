@@ -106,7 +106,7 @@ jobs:
         run: node dist/scripts/init-demo.cjs https://api.devnet.solana.com devnet "$GUARD_ID" "$DEMO_ID" "$RUNNER_TEMP/keys/deployer.json"
       - name: Test on-chain në Devnet (pagesë, swap, drainer)
         working-directory: apps
-        run: npm ci && node build.mjs >/dev/null && node dist/scripts/devnet-e2e.cjs https://api.devnet.solana.com "$GUARD_ID" "$DEMO_ID" "$RUNNER_TEMP/keys/deployer.json" | tee devnet-report.md >> "$GITHUB_STEP_SUMMARY"
+        run: node dist/scripts/devnet-e2e.cjs https://api.devnet.solana.com "$GUARD_ID" "$DEMO_ID" "$RUNNER_TEMP/keys/deployer.json" | tee devnet-report.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: sol12-demo-devnet
