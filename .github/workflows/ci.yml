@@ -1,0 +1,106 @@
+name: CI + Devnet
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy në Devnet + init-demo + test on-chain"
+        type: boolean
+        default: true
+
+env:
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Instalo Agave CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Build SBF
+        run: |
+          cargo build-sbf --manifest-path programs/blink-state-guard/Cargo.toml --sbf-out-dir target/deploy
+          cargo build-sbf --manifest-path programs/sol12-demo/Cargo.toml --sbf-out-dir target/deploy
+      - name: Teste native të rojes
+        run: cargo test -p blink-state-guard
+      - name: Teste litesvm (binarë SBF realë) + raport CU
+        run: SOL12_REQUIRE_SBF=1 cargo test -p sol12-litesvm-tests -- --nocapture --test-threads=1 2>&1 | tee litesvm.log
+      - name: SDK
+        working-directory: packages/guard-mvp
+        run: npm ci && npm test && npm run build
+      - name: Faqja demo + extension
+        working-directory: apps
+        run: npm ci && npx tsc -p tsconfig.json && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sol12-build
+          path: |
+            target/deploy/*.so
+            apps/dist
+            litesvm.log
+
+  devnet:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy
+    needs: test
+    runs-on: ubuntu-latest
+    environment: devnet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: sol12-build
+      - name: Instalo Agave CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Çelësat nga sekretet
+        env:
+          DEPLOYER: ${{ secrets.DEVNET_DEPLOYER_KEYPAIR }}
+          GUARD: ${{ secrets.GUARD_PROGRAM_KEYPAIR }}
+          DEMO: ${{ secrets.DEMO_PROGRAM_KEYPAIR }}
+        run: |
+          umask 077
+          mkdir -p "$RUNNER_TEMP/keys"
+          printf '%s' "$DEPLOYER" > "$RUNNER_TEMP/keys/deployer.json"
+          printf '%s' "$GUARD" > "$RUNNER_TEMP/keys/guard.json"
+          printf '%s' "$DEMO" > "$RUNNER_TEMP/keys/demo.json"
+          solana config set -u devnet -k "$RUNNER_TEMP/keys/deployer.json"
+          echo "GUARD_ID=$(solana-keygen pubkey "$RUNNER_TEMP/keys/guard.json")" >> "$GITHUB_ENV"
+          echo "DEMO_ID=$(solana-keygen pubkey "$RUNNER_TEMP/keys/demo.json")" >> "$GITHUB_ENV"
+      - name: Bilanci i deployer-it (airdrop nëse duhet)
+        run: |
+          echo "Deployer: $(solana address)"
+          BAL=$(solana balance --lamports | awk '{print $1}')
+          if [ "$BAL" -lt 1500000000 ]; then solana airdrop 2 || echo "::warning::Airdrop dështoi. Mbush $(solana address) te https://faucet.solana.com"; fi
+          solana balance
+      - name: Deploy programet
+        run: |
+          solana program deploy target/deploy/blink_state_guard.so --program-id "$RUNNER_TEMP/keys/guard.json"
+          solana program deploy target/deploy/sol12_demo.so --program-id "$RUNNER_TEMP/keys/demo.json"
+      - name: Init demo (Test-USDC + config.json)
+        working-directory: apps
+        run: node dist/scripts/init-demo.cjs https://api.devnet.solana.com devnet "$GUARD_ID" "$DEMO_ID" "$RUNNER_TEMP/keys/deployer.json"
+      - name: Test on-chain në Devnet (pagesë, swap, drainer)
+        working-directory: apps
+        run: npm ci && node build.mjs >/dev/null && node dist/scripts/devnet-e2e.cjs https://api.devnet.solana.com "$GUARD_ID" "$DEMO_ID" "$RUNNER_TEMP/keys/deployer.json" | tee devnet-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sol12-demo-devnet
+          path: |
+            apps/dist/demo
+            apps/devnet-report.md

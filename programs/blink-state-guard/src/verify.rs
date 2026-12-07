@@ -1,0 +1,188 @@
+//! Logjika e verifikimit, e ndarë nga runtime-i që të testohet edhe natively.
+//! Nuk alokon në heap dhe nuk shkruan asgjë.
+
+use crate::{error::GuardError, layout::*};
+
+/// Sysvar1nstructions1111111111111111111111111
+pub const SYSVAR_INSTRUCTIONS_ID: [u8; 32] = [
+    0x06, 0xa7, 0xd5, 0x17, 0x18, 0x7b, 0xd1, 0x66, 0x35, 0xda, 0xd4, 0x04, 0x55, 0xfd, 0xc2, 0xc0,
+    0xc1, 0x24, 0xc6, 0x8f, 0x21, 0x56, 0x75, 0xa5, 0xdb, 0xba, 0xcb, 0x5f, 0x08, 0x00, 0x00, 0x00,
+];
+/// 11111111111111111111111111111111
+pub const SYSTEM_PROGRAM_ID: [u8; 32] = [0u8; 32];
+/// TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
+pub const SPL_TOKEN_ID: [u8; 32] = [
+    0x06, 0xdd, 0xf6, 0xe1, 0xd7, 0x65, 0xa1, 0x93, 0xd9, 0xcb, 0xe1, 0x46, 0xce, 0xeb, 0x79, 0xac,
+    0x1c, 0xb4, 0x85, 0xed, 0x5f, 0x5b, 0x37, 0x91, 0x3a, 0x8c, 0xf5, 0x85, 0x7e, 0xff, 0x00, 0xa9,
+];
+/// TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb
+pub const TOKEN_2022_ID: [u8; 32] = [
+    0x06, 0xdd, 0xf6, 0xe1, 0xee, 0x75, 0x8f, 0xde, 0x18, 0x42, 0x5d, 0xbc, 0xe4, 0x6c, 0xcd, 0xda,
+    0xb6, 0x1a, 0xfc, 0x4d, 0x83, 0xb9, 0x0d, 0x27, 0xfe, 0xbd, 0xf9, 0x28, 0xd8, 0xa1, 0x8b, 0xfc,
+];
+
+/// Stack height kur programi thirret direkt nga transaksioni (jo nga CPI).
+pub const TRANSACTION_LEVEL_STACK_HEIGHT: u64 = 1;
+
+// Offset-et standarde të llogarisë token (identike për SPL Token dhe bazën e Token-2022).
+pub const TOKEN_ACCOUNT_LEN: usize = 165;
+const OFF_OWNER: usize = 32;
+const OFF_AMOUNT: usize = 64;
+const OFF_DELEGATE_TAG: usize = 72;
+const OFF_STATE: usize = 108;
+const OFF_CLOSE_AUTH_TAG: usize = 129;
+const OFF_CLOSE_AUTH_KEY: usize = 133;
+/// Token-2022: bajti i llojit të llogarisë pas bazës 165 B (1 = Mint, 2 = Account).
+const OFF_T22_ACCOUNT_TYPE: usize = 165;
+const T22_ACCOUNT_TYPE_ACCOUNT: u8 = 2;
+
+/// Pamje minimale e një llogarie: zbatohet nga `AccountView` on-chain dhe nga mock-et në teste.
+pub trait Account {
+    fn key(&self) -> &[u8; 32];
+    fn owner(&self) -> [u8; 32];
+    fn is_signer(&self) -> bool;
+    fn lamports(&self) -> u64;
+    fn data(&self) -> &[u8];
+}
+
+#[inline(always)]
+fn u16_at(d: &[u8], at: usize) -> Result<u16, GuardError> {
+    match d.get(at..at + 2) {
+        Some(b) => Ok(u16::from_le_bytes([b[0], b[1]])),
+        None => Err(GuardError::InvalidSysvarAccount),
+    }
+}
+
+#[inline(always)]
+fn u32_at(d: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
+}
+
+#[inline(always)]
+fn u64_at(d: &[u8], at: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&d[at..at + 8]);
+    u64::from_le_bytes(b)
+}
+
+/// Kontrollon pozicionin e rojes duke lexuar Sysvar Instructions.
+/// Formati: u16 num_ix | u16 offsets[num_ix] | ... | u16 current_idx (2 bajtët e fundit).
+/// Çdo instruksion: u16 num_accounts | (u8 flags + 32 B key) * n | 32 B program_id | u16 len | data.
+fn check_position(sysvar_data: &[u8], program_id: &[u8; 32], require_last: bool) -> Result<(), GuardError> {
+    let len = sysvar_data.len();
+    if len < 4 {
+        return Err(GuardError::InvalidSysvarAccount);
+    }
+    let total = u16_at(sysvar_data, 0)? as usize;
+    let current = u16_at(sysvar_data, len - 2)? as usize;
+    if current >= total {
+        return Err(GuardError::InvalidSysvarAccount);
+    }
+    if require_last && current + 1 != total {
+        return Err(GuardError::GuardNotLastInstruction);
+    }
+    // Program id i instruksionit top-level aktual duhet të jetë vetë roja.
+    let ix_off = u16_at(sysvar_data, 2 + current * 2)? as usize;
+    let n_accts = u16_at(sysvar_data, ix_off)? as usize;
+    let pid_off = ix_off + 2 + n_accts * 33;
+    match sysvar_data.get(pid_off..pid_off + 32) {
+        Some(pid) if pid == program_id => Ok(()),
+        Some(_) => Err(GuardError::CpiInvocationForbidden),
+        None => Err(GuardError::InvalidSysvarAccount),
+    }
+}
+
+/// Verifikimi i plotë i `AssertPostState`.
+///
+/// * `accounts[0]` user (signer), `accounts[1]` sysvar instructions, `accounts[2..]` token accounts.
+/// * `stack_height` vjen nga syscall-i `sol_get_stack_height` (1 = top-level).
+pub fn verify<A: Account>(
+    program_id: &[u8; 32],
+    accounts: &[A],
+    data: &[u8],
+    stack_height: u64,
+) -> Result<(), GuardError> {
+    let header = parse_header(data)?;
+    if accounts.len() < 2 {
+        return Err(GuardError::NotEnoughAccounts);
+    }
+    let user = &accounts[0];
+    let sysvar = &accounts[1];
+
+    // 1. Nënshkruesi.
+    if !user.is_signer() {
+        return Err(GuardError::MissingUserSignature);
+    }
+
+    // 2. Mbrojtja kundër CPI dhe pozicionimit të rremë.
+    //    Stack height kontrollohet GJITHMONË: vetëm ky kontroll garanton që nuk jemi brenda CPI
+    //    (sysvar-i tregon vetëm instruksionin top-level, jo thirrjet e brendshme).
+    if stack_height != TRANSACTION_LEVEL_STACK_HEIGHT {
+        return Err(GuardError::CpiInvocationForbidden);
+    }
+    if sysvar.key() != &SYSVAR_INSTRUCTIONS_ID {
+        return Err(GuardError::InvalidSysvarAccount);
+    }
+    check_position(sysvar.data(), program_id, header.global_flags & GF_CHECK_LAST_IX != 0)?;
+
+    // 3. Llogaria SOL e përdoruesit.
+    if user.lamports() < header.min_post_lamports {
+        return Err(GuardError::SolBalanceBelowFloor);
+    }
+    if header.global_flags & GF_CHECK_USER_SYS_OWNER != 0 && user.owner() != SYSTEM_PROGRAM_ID {
+        return Err(GuardError::UserOwnerTampered);
+    }
+
+    // 4. Llogaritë SPL / Token-2022.
+    let user_key = user.key();
+    for i in 0..header.num_token_checks {
+        let c = token_check(data, i)?;
+        let acct = accounts
+            .get(2 + c.account_idx as usize)
+            .ok_or(GuardError::InvalidAccountIndex)?;
+        check_token_account(acct, user_key, &c)?;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn check_token_account<A: Account>(acct: &A, user_key: &[u8; 32], c: &TokenCheck) -> Result<(), GuardError> {
+    let d = acct.data();
+    if acct.lamports() == 0 || d.is_empty() {
+        if c.min_post_amount == 0 && c.token_flags & TF_ALLOW_CLOSED_IF_ZERO != 0 {
+            return Ok(());
+        }
+        return Err(GuardError::TokenAccountClosedUnexpectedly);
+    }
+    let owner = acct.owner();
+    let is_t22 = owner == TOKEN_2022_ID;
+    if !(is_t22 || owner == SPL_TOKEN_ID) || d.len() < TOKEN_ACCOUNT_LEN {
+        return Err(GuardError::InvalidTokenAccount);
+    }
+    // Mbrojtje kundër ngatërrimit me Mint: SPL Token kërkon saktësisht 165 B;
+    // Token-2022 me extensions duhet të ketë AccountType::Account në bajtin 165.
+    if d.len() > TOKEN_ACCOUNT_LEN && !(is_t22 && d[OFF_T22_ACCOUNT_TYPE] == T22_ACCOUNT_TYPE_ACCOUNT) {
+        return Err(GuardError::InvalidTokenAccount);
+    }
+    // state: 0 = Uninitialized, 1 = Initialized, 2 = Frozen.
+    if d[OFF_STATE] == 0 || d[OFF_STATE] > 2 {
+        return Err(GuardError::InvalidTokenAccount);
+    }
+
+    if u64_at(d, OFF_AMOUNT) < c.min_post_amount {
+        return Err(GuardError::TokenBalanceBelowFloor);
+    }
+    if c.token_flags & TF_REQUIRE_USER_OWNER != 0 && &d[OFF_OWNER..OFF_OWNER + 32] != user_key {
+        return Err(GuardError::TokenOwnerChanged);
+    }
+    if c.token_flags & TF_REQUIRE_NO_DELEGATE != 0 && u32_at(d, OFF_DELEGATE_TAG) != 0 {
+        return Err(GuardError::UnexpectedDelegateSet);
+    }
+    if c.token_flags & TF_REQUIRE_NO_CLOSE_AUTH != 0
+        && u32_at(d, OFF_CLOSE_AUTH_TAG) != 0
+        && &d[OFF_CLOSE_AUTH_KEY..OFF_CLOSE_AUTH_KEY + 32] != user_key
+    {
+        return Err(GuardError::UnexpectedCloseAuthority);
+    }
+    Ok(())
+}

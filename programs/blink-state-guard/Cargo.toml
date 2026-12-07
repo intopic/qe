@@ -1,0 +1,27 @@
+[package]
+name = "blink-state-guard"
+version = "0.1.0"
+edition = "2021"
+description = "SOL-12 on-chain post-state guard (AssertPostState). Stateless, no heap, no Anchor."
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = []
+# Build the program entrypoint (enabled automatically on target_os = "solana").
+no-entrypoint = []
+std-helpers = []
+# Vetëm për të kontrolluar entrypoint-in në host pa toolchain SBF.
+entry-check = []
+
+[dependencies]
+pinocchio = { version = "0.12.0", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+[dev-dependencies]
+bs58 = "0.5.1"
+

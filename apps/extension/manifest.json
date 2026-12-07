@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "SOL-12 Guard MVP",
+  "short_name": "SOL-12 Guard",
+  "version": "0.1.0",
+  "description": "Mbron pagesat, swap-et dhe Blinks në Solana: 4 rregullat PAINS + roje on-chain që anulon transaksionin nëse ekzekutimi real del jashtë asaj që pranuat.",
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "permissions": ["storage"],
+  "options_page": "options.html",
+  "action": { "default_title": "SOL-12 Guard", "default_popup": "options.html" },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"],
+      "js": ["inpage.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    }
+  ]
+}

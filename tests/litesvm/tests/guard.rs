@@ -1,0 +1,407 @@
+//! Testet e pranimit 1–5 dhe buxheti i CU, end-to-end me litesvm mbi binarët SBF realë.
+//!
+//! Kërkon `cargo build-sbf` më parë (krijon `target/deploy/*.so`). Nëse binarët mungojnë,
+//! testet shkruajnë një njoftim dhe kalojnë pa u ekzekutuar, që `cargo test` të mos bjerë në CI pa toolchain SBF.
+
+use blink_state_guard::{error::GuardError, layout::*};
+use litesvm::LiteSVM;
+use solana_account::{Account, ReadableAccount};
+use solana_address::Address;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_instruction_error::InstructionError;
+use solana_keypair::Keypair;
+use solana_message::Message;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
+use solana_transaction_error::TransactionError;
+use solana_clock::Clock;
+use std::path::PathBuf;
+
+const GUARD_ID: Address = Address::new_from_array([0x5a; 32]);
+const ATTACKER_ID: Address = Address::new_from_array([0xbe; 32]);
+const SYSVAR_IX: Address = Address::from_str_const("Sysvar1nstructions1111111111111111111111111");
+const SPL_TOKEN: Address = Address::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+const TOKEN_2022: Address = Address::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+const SYSTEM: Address = Address::new_from_array([0; 32]);
+const ATA_PROGRAM: Address = Address::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const SOL: u64 = 1_000_000_000;
+
+fn deploy_dir() -> PathBuf {
+    std::env::var("SBF_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/deploy"))
+}
+
+struct Env {
+    svm: LiteSVM,
+    user: Keypair,
+    attacker: Address,
+}
+
+fn setup() -> Option<Env> {
+    let dir = deploy_dir();
+    let guard = dir.join("blink_state_guard.so");
+    let attacker = dir.join("sol12_demo.so");
+    if !guard.exists() || !attacker.exists() {
+        // Në CI vendos SOL12_REQUIRE_SBF=1 që mungesa e binarëve të jetë gabim, jo SKIP i heshtur.
+        assert!(std::env::var_os("SOL12_REQUIRE_SBF").is_none(), "mungojnë binarët SBF: {guard:?} / {attacker:?}");
+        eprintln!("SKIP: mungojnë {guard:?} / {attacker:?} — ekzekuto `cargo build-sbf` më parë");
+        return None;
+    }
+    let mut svm = LiteSVM::new();
+    svm.add_program_from_file(GUARD_ID, guard).unwrap();
+    svm.add_program_from_file(ATTACKER_ID, attacker).unwrap();
+    let user = Keypair::new();
+    svm.airdrop(&user.pubkey(), 10 * SOL).unwrap();
+    let attacker = Address::new_unique();
+    svm.airdrop(&attacker, SOL).unwrap();
+    Some(Env { svm, user, attacker })
+}
+
+fn guard_ix(user: &Address, sysvar: &Address, data: Vec<u8>, tokens: &[Address]) -> Instruction {
+    let mut accounts = vec![AccountMeta::new_readonly(*user, true), AccountMeta::new_readonly(*sysvar, false)];
+    accounts.extend(tokens.iter().map(|t| AccountMeta::new_readonly(*t, false)));
+    Instruction { program_id: GUARD_ID, accounts, data }
+}
+
+fn send(env: &mut Env, ixs: &[Instruction]) -> Result<u64, TransactionError> {
+    let tx = Transaction::new(
+        &[&env.user],
+        Message::new(ixs, Some(&env.user.pubkey())),
+        env.svm.latest_blockhash(),
+    );
+    let r = env.svm.send_transaction(tx);
+    env.svm.expire_blockhash();
+    match r {
+        Ok(m) => Ok(m.compute_units_consumed),
+        Err(f) => {
+            eprintln!("{}", f.meta.logs.join("\n"));
+            Err(f.err)
+        }
+    }
+}
+
+fn expect_guard_err(r: Result<u64, TransactionError>, ix_index: u8, e: GuardError) {
+    assert_eq!(
+        r.unwrap_err(),
+        TransactionError::InstructionError(ix_index, InstructionError::Custom(e as u32))
+    );
+}
+
+fn drain_ix(env: &Env, lamports: u64) -> Instruction {
+    let mut data = vec![0u8];
+    data.extend_from_slice(&lamports.to_le_bytes());
+    Instruction {
+        program_id: ATTACKER_ID,
+        accounts: vec![
+            AccountMeta::new(env.user.pubkey(), true),
+            AccountMeta::new(env.attacker, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+        ],
+        data,
+    }
+}
+
+/// Llogari token 165 B e inicializuar, me pronar `owner`.
+fn put_token_account(svm: &mut LiteSVM, program: Address, mint: Address, owner: Address, amount: u64) -> Address {
+    let key = Address::new_unique();
+    let mut d = vec![0u8; 165];
+    d[0..32].copy_from_slice(mint.as_ref());
+    d[32..64].copy_from_slice(owner.as_ref());
+    d[64..72].copy_from_slice(&amount.to_le_bytes());
+    d[108] = 1;
+    let lamports = svm.minimum_balance_for_rent_exemption(165);
+    svm.set_account(key, Account { lamports, data: d, owner: program, executable: false, rent_epoch: 0 }).unwrap();
+    key
+}
+
+fn put_mint(svm: &mut LiteSVM, program: Address, authority: Address) -> Address {
+    let key = Address::new_unique();
+    let mut d = vec![0u8; 82];
+    d[0..4].copy_from_slice(&1u32.to_le_bytes());
+    d[4..36].copy_from_slice(authority.as_ref());
+    d[36..44].copy_from_slice(&u64::MAX.to_le_bytes());
+    d[44] = 6; // decimals
+    d[45] = 1; // is_initialized
+    let lamports = svm.minimum_balance_for_rent_exemption(82);
+    svm.set_account(key, Account { lamports, data: d, owner: program, executable: false, rent_epoch: 0 }).unwrap();
+    key
+}
+
+fn token_transfer_ix(program: Address, src: Address, dst: Address, owner: Address, amount: u64) -> Instruction {
+    let mut data = vec![3u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    Instruction {
+        program_id: program,
+        accounts: vec![AccountMeta::new(src, false), AccountMeta::new(dst, false), AccountMeta::new_readonly(owner, true)],
+        data,
+    }
+}
+
+const GF: u8 = GF_CHECK_LAST_IX | GF_CHECK_USER_SYS_OWNER;
+const TF: u8 = TF_REQUIRE_USER_OWNER | TF_REQUIRE_NO_DELEGATE | TF_REQUIRE_NO_CLOSE_AUTH;
+const FEE_BUFFER: u64 = 50_000;
+
+/// Kriteri 1: simulimi tregon -0.01 SOL, ekzekutimi real merr 0.5 SOL → revert.
+#[test]
+fn t1_bait_and_switch_sol() {
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let switch = Address::new_unique();
+    env.svm
+        .set_account(switch, Account { lamports: SOL, data: vec![0], owner: ATTACKER_ID, executable: false, rent_epoch: 0 })
+        .unwrap();
+    let mut data = vec![1u8];
+    data.extend_from_slice(&(SOL / 100).to_le_bytes());
+    data.extend_from_slice(&(SOL / 2).to_le_bytes());
+    let bait = Instruction {
+        program_id: ATTACKER_ID,
+        accounts: vec![
+            AccountMeta::new(user, true),
+            AccountMeta::new(env.attacker, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::new_readonly(switch, false),
+        ],
+        data,
+    };
+
+    // "Simulimi" që sheh portofoli: kufiri llogaritet nga gjendja pas simulimit, si në SDK.
+    let pre = env.svm.get_balance(&user).unwrap();
+    let post_sim = pre - SOL / 100 - 5_000;
+    let floor = post_sim - FEE_BUFFER;
+    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, floor, &[]), &[]);
+    let tx = Transaction::new(&[&env.user], Message::new(&[bait.clone(), guard.clone()], Some(&user)), env.svm.latest_blockhash());
+    let sim = env.svm.simulate_transaction(tx).expect("simulimi duhet të kalojë");
+    assert!(sim.meta.compute_units_consumed > 0);
+
+    // Sulmuesi e "arm"-on kontratën ndërmjet nënshkrimit dhe përfshirjes në bllok.
+    env.svm
+        .set_account(switch, Account { lamports: SOL, data: vec![1], owner: ATTACKER_ID, executable: false, rent_epoch: 0 })
+        .unwrap();
+    expect_guard_err(send(&mut env, &[bait, guard]), 1, GuardError::SolBalanceBelowFloor);
+    // Përdoruesi humb vetëm tarifën bazë, asnjë lamport te sulmuesi.
+    assert_eq!(env.svm.get_balance(&env.attacker).unwrap(), SOL);
+    assert!(env.svm.get_balance(&user).unwrap() >= pre - 5_000);
+}
+
+/// Kriteri 2: bait-and-switch për SPL Token dhe Token-2022.
+#[test]
+fn t2_bait_and_switch_tokens() {
+    for program in [SPL_TOKEN, TOKEN_2022] {
+        let Some(mut env) = setup() else { return };
+        let user = env.user.pubkey();
+        let mint = put_mint(&mut env.svm, program, env.attacker);
+        let src = put_token_account(&mut env.svm, program, mint, user, 1_000_000);
+        let dst = put_token_account(&mut env.svm, program, mint, env.attacker, 0);
+        // Përdoruesi pranoi -10 njësi; ekzekutimi merr 900_000.
+        let floor = 1_000_000 - 10;
+        let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, 0, &[TokenCheck { account_idx: 0, min_post_amount: floor, token_flags: TF }]), &[src]);
+        let steal = token_transfer_ix(program, src, dst, user, 900_000);
+        expect_guard_err(send(&mut env, &[steal, guard.clone()]), 1, GuardError::TokenBalanceBelowFloor);
+        // Transferta e pranuar kalon.
+        let ok = token_transfer_ix(program, src, dst, user, 10);
+        send(&mut env, &[ok, guard]).expect("transferta brenda kufirit duhet të kalojë");
+    }
+}
+
+/// Kriteri 3: roja si ix #0, vjedhja si ix #1.
+#[test]
+fn t3_guard_not_last() {
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
+    let drain = drain_ix(&env, SOL);
+    expect_guard_err(send(&mut env, &[guard, drain]), 0, GuardError::GuardNotLastInstruction);
+}
+
+/// Kriteri 4: roja e thirrur përmes CPI.
+#[test]
+fn t4_cpi_forbidden() {
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let mut data = vec![2u8];
+    data.extend(encode(GF, 0, &[]));
+    let ix = Instruction {
+        program_id: ATTACKER_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(user, true),
+            AccountMeta::new_readonly(SYSVAR_IX, false),
+            AccountMeta::new_readonly(GUARD_ID, false),
+        ],
+        data,
+    };
+    expect_guard_err(send(&mut env, &[ix]), 0, GuardError::CpiInvocationForbidden);
+}
+
+/// Kriteri 5: llogari e rreme në vend të Sysvar Instructions.
+#[test]
+fn t5_fake_sysvar() {
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let fake = Address::new_unique();
+    // Të dhëna që imitojnë një sysvar "të mirë" ku roja duket e fundit.
+    let mut d = vec![1, 0, 4, 0, 0, 0];
+    d.extend_from_slice(GUARD_ID.as_ref());
+    d.extend_from_slice(&[0, 0, 0, 0]);
+    env.svm.set_account(fake, Account { lamports: SOL, data: d, owner: ATTACKER_ID, executable: false, rent_epoch: 0 }).unwrap();
+    let drain = drain_ix(&env, SOL);
+    let guard = guard_ix(&user, &fake, encode(GF, 0, &[]), &[]);
+    expect_guard_err(send(&mut env, &[drain, guard]), 1, GuardError::InvalidSysvarAccount);
+}
+
+/// Sulmi Assign: llogaria e përdoruesit i kalon një programi tjetër.
+#[test]
+fn assign_attack_reverts() {
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let assign = solana_system_interface::instruction::assign(&user, &ATTACKER_ID);
+    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
+    expect_guard_err(send(&mut env, &[assign, guard]), 1, GuardError::UserOwnerTampered);
+}
+
+/// Kriteri 10 (pjesa on-chain): ≤ 5,000 CU për 1 kontroll SOL + 2 kontrolle token.
+#[test]
+fn cu_budget_one_sol_two_tokens() {
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let mint_a = put_mint(&mut env.svm, SPL_TOKEN, env.attacker);
+    let mint_b = put_mint(&mut env.svm, TOKEN_2022, env.attacker);
+    let a = put_token_account(&mut env.svm, SPL_TOKEN, mint_a, user, 500);
+    let b = put_token_account(&mut env.svm, TOKEN_2022, mint_b, user, 700);
+    let data = encode(GF, SOL, &[
+        TokenCheck { account_idx: 0, min_post_amount: 500, token_flags: TF },
+        TokenCheck { account_idx: 1, min_post_amount: 700, token_flags: TF },
+    ]);
+    assert_eq!(data.len(), 31);
+    let cu = send(&mut env, &[guard_ix(&user, &SYSVAR_IX, data, &[a, b])]).unwrap();
+    println!("CU REPORT: blink-state-guard (1 SOL + 2 token checks) = {cu} CU");
+    assert!(cu <= 5_000, "roja konsumoi {cu} CU");
+}
+
+// ─── Programi demo i Devnet: swap i ndershëm dhe bait-and-switch me kohë ───────────────────
+
+fn ata(owner: &Address, mint: &Address) -> Address {
+    Address::find_program_address(&[owner.as_ref(), SPL_TOKEN.as_ref(), mint.as_ref()], &ATA_PROGRAM).0
+}
+
+fn demo_pda(seeds: &[&[u8]]) -> Address {
+    Address::find_program_address(seeds, &ATTACKER_ID).0
+}
+
+fn init_usdc(env: &mut Env) -> (Address, Address) {
+    let mint = demo_pda(&[sol12_demo::MINT_SEED]);
+    let auth = demo_pda(&[sol12_demo::MINT_AUTH_SEED]);
+    let ix = Instruction {
+        program_id: ATTACKER_ID,
+        accounts: vec![
+            AccountMeta::new(env.user.pubkey(), true),
+            AccountMeta::new(mint, false),
+            AccountMeta::new_readonly(auth, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::new_readonly(SPL_TOKEN, false),
+        ],
+        data: vec![4],
+    };
+    send(env, &[ix.clone()]).expect("InitTestUsdc");
+    // Idempotent.
+    send(env, &[ix]).expect("InitTestUsdc e dytë");
+    (mint, auth)
+}
+
+/// Test 2 i faqes demo / Kriteri 7: swap SOL → Test-USDC me ATA të re + 0.5% slippage → kalon me rojën.
+#[test]
+fn demo_swap_with_new_ata_passes_guard() {
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let (mint, auth) = init_usdc(&mut env);
+    let user_ata = ata(&user, &mint);
+    let vault = demo_pda(&[sol12_demo::VAULT_SEED]);
+    let create_ata = Instruction {
+        program_id: ATA_PROGRAM,
+        accounts: vec![
+            AccountMeta::new(user, true),
+            AccountMeta::new(user_ata, false),
+            AccountMeta::new_readonly(user, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::new_readonly(SPL_TOKEN, false),
+        ],
+        data: vec![1],
+    };
+    let lamports = SOL / 10;
+    let mut d = vec![5u8];
+    d.extend_from_slice(&lamports.to_le_bytes());
+    let swap = Instruction {
+        program_id: ATTACKER_ID,
+        accounts: vec![
+            AccountMeta::new(user, true),
+            AccountMeta::new(vault, false),
+            AccountMeta::new(mint, false),
+            AccountMeta::new(user_ata, false),
+            AccountMeta::new_readonly(auth, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::new_readonly(SPL_TOKEN, false),
+        ],
+        data: d,
+    };
+    let expected_out = lamports * 150 / 1000; // 15 USDC
+    let min_out = expected_out * (10_000 - 50) / 10_000;
+    let pre = env.svm.get_balance(&user).unwrap();
+    let ata_rent = env.svm.minimum_balance_for_rent_exemption(165);
+    let floor = pre - lamports - ata_rent - 5_000 - FEE_BUFFER;
+    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, floor, &[TokenCheck { account_idx: 0, min_post_amount: min_out, token_flags: TF }]), &[user_ata]);
+    send(&mut env, &[create_ata, swap, guard]).expect("swap-i i ndershëm duhet të kalojë");
+    let data = env.svm.get_account(&user_ata).unwrap().data;
+    assert_eq!(u64::from_le_bytes(data[64..72].try_into().unwrap()), expected_out);
+}
+
+/// Test 3 i faqes demo: switch-i armohet me kohë pas simulimit → revert SolBalanceBelowFloor.
+#[test]
+fn demo_timed_bait_and_switch_reverts() {
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let switch = demo_pda(&[sol12_demo::SWITCH_SEED, user.as_ref()]);
+    let arm = |secs: u32| Instruction {
+        program_id: ATTACKER_ID,
+        accounts: vec![AccountMeta::new(user, true), AccountMeta::new(switch, false), AccountMeta::new_readonly(SYSTEM, false)],
+        data: [&[3u8][..], &secs.to_le_bytes()].concat(),
+    };
+    let mut clock: Clock = env.svm.get_sysvar();
+    clock.unix_timestamp = 1_000_000;
+    env.svm.set_sysvar(&clock);
+    // Krijo switch-in, i skaduar që në fillim (0 sekonda → skadon menjëherë pas kësaj sekonde).
+    send(&mut env, &[arm(0)]).unwrap();
+    clock.unix_timestamp += 5;
+    env.svm.set_sysvar(&clock);
+
+    let mut data = vec![1u8];
+    data.extend_from_slice(&(SOL / 100).to_le_bytes());
+    data.extend_from_slice(&SOL.to_le_bytes());
+    let bait = Instruction {
+        program_id: ATTACKER_ID,
+        accounts: vec![
+            AccountMeta::new(user, true),
+            AccountMeta::new(env.attacker, false),
+            AccountMeta::new_readonly(SYSTEM, false),
+            AccountMeta::new_readonly(switch, false),
+        ],
+        data,
+    };
+    // Simulimi (switch i fikur) tregon -0.01 SOL.
+    let pre = env.svm.get_balance(&user).unwrap();
+    let tx = Transaction::new(&[&env.user], Message::new(std::slice::from_ref(&bait), Some(&user)), env.svm.latest_blockhash());
+    let sim = env.svm.simulate_transaction(tx).unwrap();
+    let post_sim = sim.post_accounts.iter().find(|(k, _)| *k == user).map(|(_, a)| a.lamports()).unwrap();
+    assert_eq!(pre - post_sim, SOL / 100 + 5_000);
+
+    // Sulmuesi armon switch-in (tx i parë), pastaj ekzekutohet tx-i i rojës.
+    send(&mut env, &[arm(30)]).unwrap();
+    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, post_sim - FEE_BUFFER, &[]), &[]);
+    let before = env.svm.get_balance(&env.attacker).unwrap();
+    expect_guard_err(send(&mut env, &[bait.clone(), guard]), 1, GuardError::SolBalanceBelowFloor);
+    assert_eq!(env.svm.get_balance(&env.attacker).unwrap(), before);
+
+    // Pa rojë, i njëjti tx do ia merrte 1 SOL (kjo tregohet në demo me "Mbrojtja: OFF").
+    send(&mut env, &[bait]).unwrap();
+    assert_eq!(env.svm.get_balance(&env.attacker).unwrap(), before + SOL);
+}

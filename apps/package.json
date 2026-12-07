@@ -1,0 +1,19 @@
+{
+  "name": "sol12-apps",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch"
+  },
+  "dependencies": {
+    "@solana/web3.js": "1.98.4",
+    "bs58": "^6.0.0",
+    "buffer": "^6.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.9.3"
+  }
+}

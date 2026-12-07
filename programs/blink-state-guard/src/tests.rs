@@ -1,0 +1,276 @@
+//! Teste native të logjikës (pa SBF). Testet end-to-end me litesvm janë te `tests/litesvm.rs`.
+use crate::{error::GuardError as E, layout::*, verify::*};
+use std::vec::Vec;
+
+const PROGRAM: [u8; 32] = [7u8; 32];
+const USER: [u8; 32] = [1u8; 32];
+const ATTACKER: [u8; 32] = [9u8; 32];
+const OTHER_PROGRAM: [u8; 32] = [5u8; 32];
+
+#[derive(Clone)]
+struct Mock {
+    key: [u8; 32],
+    owner: [u8; 32],
+    signer: bool,
+    lamports: u64,
+    data: Vec<u8>,
+}
+impl Account for Mock {
+    fn key(&self) -> &[u8; 32] { &self.key }
+    fn owner(&self) -> [u8; 32] { self.owner }
+    fn is_signer(&self) -> bool { self.signer }
+    fn lamports(&self) -> u64 { self.lamports }
+    fn data(&self) -> &[u8] { &self.data }
+}
+
+fn b58(s: &str) -> [u8; 32] {
+    bs58::decode(s).into_vec().unwrap().try_into().unwrap()
+}
+
+/// Ndërton të dhënat e Sysvar Instructions si runtime-i: (program_id, numri i llogarive) për çdo ix.
+fn sysvar_data(ixs: &[([u8; 32], usize)], current: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    let header_len = 2 + 2 * ixs.len();
+    let mut offsets = Vec::new();
+    for (pid, n) in ixs {
+        offsets.push((header_len + body.len()) as u16);
+        body.extend_from_slice(&(*n as u16).to_le_bytes());
+        for k in 0..*n {
+            body.push(0);
+            body.extend_from_slice(&[k as u8; 32]);
+        }
+        body.extend_from_slice(pid);
+        body.extend_from_slice(&3u16.to_le_bytes());
+        body.extend_from_slice(&[1, 2, 3]);
+    }
+    let mut d = (ixs.len() as u16).to_le_bytes().to_vec();
+    for o in offsets { d.extend_from_slice(&o.to_le_bytes()); }
+    d.extend(body);
+    d.extend_from_slice(&current.to_le_bytes());
+    d
+}
+
+fn sysvar_acct(data: Vec<u8>) -> Mock {
+    Mock { key: SYSVAR_INSTRUCTIONS_ID, owner: [0; 32], signer: false, lamports: 1, data }
+}
+
+fn user(lamports: u64) -> Mock {
+    Mock { key: USER, owner: SYSTEM_PROGRAM_ID, signer: true, lamports, data: Vec::new() }
+}
+
+fn token_acct(program: [u8; 32], owner: [u8; 32], amount: u64) -> Mock {
+    let mut d = vec![0u8; 165];
+    d[0..32].copy_from_slice(&[3u8; 32]); // mint
+    d[32..64].copy_from_slice(&owner);
+    d[64..72].copy_from_slice(&amount.to_le_bytes());
+    d[108] = 1; // Initialized
+    Mock { key: [0xAA; 32], owner: program, signer: false, lamports: 2_039_280, data: d }
+}
+
+/// Transaksion tipik: [ComputeBudget, Swap, Guard] me rojën të fundit.
+fn std_sysvar() -> Mock {
+    sysvar_acct(sysvar_data(&[(OTHER_PROGRAM, 0), (OTHER_PROGRAM, 5), (PROGRAM, 4)], 2))
+}
+
+const ALL_TF: u8 = TF_REQUIRE_USER_OWNER | TF_REQUIRE_NO_DELEGATE | TF_REQUIRE_NO_CLOSE_AUTH;
+const ALL_GF: u8 = GF_CHECK_LAST_IX | GF_CHECK_USER_SYS_OWNER;
+
+fn tc(idx: u8, min: u64) -> TokenCheck { TokenCheck { account_idx: idx, min_post_amount: min, token_flags: ALL_TF } }
+
+fn run(accts: &[Mock], data: &[u8]) -> Result<(), E> { verify(&PROGRAM, accts, data, 1) }
+
+#[test]
+fn program_id_constants_match_base58() {
+    assert_eq!(SPL_TOKEN_ID, b58("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"));
+    assert_eq!(TOKEN_2022_ID, b58("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"));
+    assert_eq!(SYSVAR_INSTRUCTIONS_ID, b58("Sysvar1nstructions1111111111111111111111111"));
+}
+
+#[test]
+fn swap_payload_is_31_bytes() {
+    let d = encode(ALL_GF, 0, &[tc(0, 1), tc(1, 1)]);
+    assert_eq!(d.len(), 31);
+    assert!(MAX_IX_LEN <= 256);
+}
+
+#[test]
+fn happy_path_sol_spl_t22() {
+    let accts = [user(1_000), std_sysvar(), token_acct(SPL_TOKEN_ID, USER, 500), token_acct(TOKEN_2022_ID, USER, 7)];
+    assert_eq!(run(&accts, &encode(ALL_GF, 1_000, &[tc(0, 500), tc(1, 7)])), Ok(()));
+}
+
+// Kriteri 1: bait-and-switch SOL.
+#[test]
+fn sol_below_floor_reverts() {
+    let accts = [user(999), std_sysvar()];
+    assert_eq!(run(&accts, &encode(ALL_GF, 1_000, &[])), Err(E::SolBalanceBelowFloor));
+}
+
+// Kriteri 2: bait-and-switch SPL dhe Token-2022.
+#[test]
+fn token_below_floor_reverts_spl_and_t22() {
+    for prog in [SPL_TOKEN_ID, TOKEN_2022_ID] {
+        let accts = [user(1), std_sysvar(), token_acct(prog, USER, 499)];
+        assert_eq!(run(&accts, &encode(ALL_GF, 0, &[tc(0, 500)])), Err(E::TokenBalanceBelowFloor));
+    }
+}
+
+// Kriteri 3: roja si ix #1, vjedhja si ix #2.
+#[test]
+fn guard_not_last_reverts() {
+    let sys = sysvar_acct(sysvar_data(&[(PROGRAM, 2), (ATTACKER, 3)], 0));
+    assert_eq!(run(&[user(10), sys], &encode(ALL_GF, 0, &[])), Err(E::GuardNotLastInstruction));
+}
+
+// Kriteri 4: roja e thirrur brenda CPI (stack height 2), edhe kur top-level ix i fundit është i sulmuesit.
+#[test]
+fn cpi_invocation_reverts() {
+    let sys = sysvar_acct(sysvar_data(&[(OTHER_PROGRAM, 0), (ATTACKER, 3)], 1));
+    assert_eq!(verify(&PROGRAM, &[user(10), sys.clone()], &encode(ALL_GF, 0, &[]), 2), Err(E::CpiInvocationForbidden));
+    // Edhe nëse stack height do raportohej 1, program id-ja në sysvar e kap.
+    assert_eq!(verify(&PROGRAM, &[user(10), sys], &encode(ALL_GF, 0, &[]), 1), Err(E::CpiInvocationForbidden));
+}
+
+// Kriteri 5: sysvar fals.
+#[test]
+fn fake_sysvar_reverts() {
+    let mut fake = std_sysvar();
+    fake.key = ATTACKER;
+    assert_eq!(run(&[user(10), fake], &encode(ALL_GF, 0, &[])), Err(E::InvalidSysvarAccount));
+}
+
+#[test]
+fn corrupted_sysvar_data_does_not_panic() {
+    for data in [vec![], vec![1], vec![1, 0, 0, 0], vec![5, 0, 0xff, 0xff, 4, 0], vec![1, 0, 4, 0, 0xff, 0xff, 0, 0]] {
+        let r = run(&[user(10), sysvar_acct(data)], &encode(ALL_GF, 0, &[]));
+        assert!(r.is_err());
+    }
+}
+
+#[test]
+fn missing_signature_reverts() {
+    let mut u = user(10);
+    u.signer = false;
+    assert_eq!(run(&[u, std_sysvar()], &encode(ALL_GF, 0, &[])), Err(E::MissingUserSignature));
+}
+
+#[test]
+fn assign_attack_reverts() {
+    let mut u = user(10);
+    u.owner = ATTACKER;
+    assert_eq!(run(&[u.clone(), std_sysvar()], &encode(ALL_GF, 0, &[])), Err(E::UserOwnerTampered));
+    // Pa flag-un, nuk kontrollohet.
+    assert_eq!(run(&[u, std_sysvar()], &encode(GF_CHECK_LAST_IX, 0, &[])), Ok(()));
+}
+
+#[test]
+fn token_owner_changed_reverts() {
+    let accts = [user(1), std_sysvar(), token_acct(SPL_TOKEN_ID, ATTACKER, 500)];
+    assert_eq!(run(&accts, &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::TokenOwnerChanged));
+}
+
+#[test]
+fn delegate_set_reverts() {
+    let mut t = token_acct(SPL_TOKEN_ID, USER, 500);
+    t.data[72] = 1;
+    t.data[76..108].copy_from_slice(&ATTACKER);
+    assert_eq!(run(&[user(1), std_sysvar(), t], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::UnexpectedDelegateSet));
+}
+
+#[test]
+fn close_authority_foreign_reverts_user_ok() {
+    let mut t = token_acct(SPL_TOKEN_ID, USER, 500);
+    t.data[129] = 1;
+    t.data[133..165].copy_from_slice(&ATTACKER);
+    assert_eq!(run(&[user(1), std_sysvar(), t.clone()], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::UnexpectedCloseAuthority));
+    t.data[133..165].copy_from_slice(&USER);
+    assert_eq!(run(&[user(1), std_sysvar(), t], &encode(ALL_GF, 0, &[tc(0, 0)])), Ok(()));
+}
+
+#[test]
+fn closed_account_rules() {
+    let closed = Mock { key: [0xAA; 32], owner: SYSTEM_PROGRAM_ID, signer: false, lamports: 0, data: vec![] };
+    let allow = TokenCheck { account_idx: 0, min_post_amount: 0, token_flags: ALL_TF | TF_ALLOW_CLOSED_IF_ZERO };
+    assert_eq!(run(&[user(1), std_sysvar(), closed.clone()], &encode(ALL_GF, 0, &[allow])), Ok(()));
+    // Pa flag ose me min > 0 → revert.
+    assert_eq!(run(&[user(1), std_sysvar(), closed.clone()], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::TokenAccountClosedUnexpectedly));
+    let bad = TokenCheck { min_post_amount: 1, ..allow };
+    assert_eq!(run(&[user(1), std_sysvar(), closed], &encode(ALL_GF, 0, &[bad])), Err(E::TokenAccountClosedUnexpectedly));
+}
+
+#[test]
+fn invalid_token_accounts_rejected() {
+    // Llogari jo-token (pronar i rremë).
+    let fake = token_acct(ATTACKER, USER, u64::MAX);
+    assert_eq!(run(&[user(1), std_sysvar(), fake], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::InvalidTokenAccount));
+    // Token-2022 Mint i maskuar si llogari (AccountType = 1).
+    let mut mint = token_acct(TOKEN_2022_ID, USER, u64::MAX);
+    mint.data.resize(170, 0);
+    mint.data[165] = 1;
+    assert_eq!(run(&[user(1), std_sysvar(), mint.clone()], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::InvalidTokenAccount));
+    mint.data[165] = 2; // llogari Token-2022 me extensions → OK
+    assert_eq!(run(&[user(1), std_sysvar(), mint], &encode(ALL_GF, 0, &[tc(0, 0)])), Ok(()));
+    // SPL Token me gjatësi > 165 nuk ekziston.
+    let mut long = token_acct(SPL_TOKEN_ID, USER, 1);
+    long.data.push(2);
+    assert_eq!(run(&[user(1), std_sysvar(), long], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::InvalidTokenAccount));
+    // E pa-inicializuar.
+    let mut un = token_acct(SPL_TOKEN_ID, USER, 1);
+    un.data[108] = 0;
+    assert_eq!(run(&[user(1), std_sysvar(), un], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::InvalidTokenAccount));
+    // E shkurtër.
+    let mut short = token_acct(SPL_TOKEN_ID, USER, 1);
+    short.data.truncate(100);
+    assert_eq!(run(&[user(1), std_sysvar(), short], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::InvalidTokenAccount));
+}
+
+#[test]
+fn bad_account_index_and_missing_accounts() {
+    assert_eq!(run(&[user(1), std_sysvar()], &encode(ALL_GF, 0, &[tc(0, 0)])), Err(E::InvalidAccountIndex));
+    assert_eq!(run(&[user(1)], &encode(ALL_GF, 0, &[])), Err(E::NotEnoughAccounts));
+}
+
+#[test]
+fn malformed_instruction_data_rejected() {
+    let good = encode(ALL_GF, 0, &[tc(0, 0)]);
+    let accts = [user(1), std_sysvar(), token_acct(SPL_TOKEN_ID, USER, 1)];
+    let mut cases: Vec<Vec<u8>> = vec![vec![], vec![1], good[..good.len() - 1].to_vec()];
+    let mut trailing = good.clone(); trailing.push(0); cases.push(trailing);
+    let mut disc = good.clone(); disc[0] = 2; cases.push(disc);
+    let mut gflags = good.clone(); gflags[1] = 0x80; cases.push(gflags);
+    let mut tflags = good.clone(); tflags[20] = 0x10; cases.push(tflags);
+    let mut too_many = encode(ALL_GF, 0, &[]); too_many[10] = 17; too_many.resize(11 + 170, 0); cases.push(too_many);
+    for c in cases {
+        assert_eq!(run(&accts, &c), Err(E::InvalidInstructionData), "{c:?}");
+    }
+}
+
+/// Fuzz i thjeshtë deterministik: inpute të rastësishme nuk duhet të shkaktojnë panic.
+#[test]
+fn fuzz_no_panics() {
+    let mut s: u64 = 0x1234_5678_9abc_def0;
+    let mut rnd = || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+    for _ in 0..20_000 {
+        let n = (rnd() % 200) as usize;
+        let mut data: Vec<u8> = (0..n).map(|_| rnd() as u8).collect();
+        if n > 0 && rnd() % 2 == 0 { data[0] = 1; }
+        let sn = (rnd() % 300) as usize;
+        let sys: Vec<u8> = (0..sn).map(|_| rnd() as u8).collect();
+        let mut t = token_acct(if rnd() % 2 == 0 { SPL_TOKEN_ID } else { TOKEN_2022_ID }, USER, rnd());
+        let tl = 100 + (rnd() % 120) as usize;
+        t.data.resize(tl, rnd() as u8);
+        let accts = [user(rnd()), sysvar_acct(sys), t.clone(), t];
+        let _ = verify(&PROGRAM, &accts, &data, rnd() % 3);
+    }
+}
+
+/// I njëjti vektor testohet në SDK-në TypeScript (`encodeAssertPostState`).
+#[test]
+fn golden_vector_matches_sdk() {
+    let d = encode(ALL_GF, 1_000_000_000, &[
+        TokenCheck { account_idx: 0, min_post_amount: 500, token_flags: ALL_TF },
+        TokenCheck { account_idx: 1, min_post_amount: 149_250_000, token_flags: ALL_TF | TF_ALLOW_CLOSED_IF_ZERO },
+    ]);
+    let hex: std::string::String = d.iter().map(|b| std::format!("{b:02x}")).collect();
+    assert_eq!(hex, "010300ca9a3b000000000200f40100000000000007" .to_owned() + "01d05fe508000000000f");
+}

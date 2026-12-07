@@ -1,0 +1,19 @@
+[package]
+description = "VETËM DEVNET/TESTE: programi demo i SOL-12 (swap Test-USDC i ndershëm + kontratë sulmuese bait-and-switch)."
+name = "sol12-demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
+pinocchio-system = "0.7"
+pinocchio-token = "0.8"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+entry-check = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

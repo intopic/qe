@@ -1,0 +1,31 @@
+{
+  "name": "@sol12/guard-mvp",
+  "version": "0.1.0",
+  "description": "SOL-12 Guard MVP: PAINS rules, simulation-derived bounds and on-chain AssertPostState guard for Solana transactions.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "license": "Apache-2.0",
+  "peerDependencies": {
+    "@solana/web3.js": "^1.98.4"
+  },
+  "dependencies": {
+    "bs58": "^6.0.0",
+    "buffer": "^6.0.3"
+  },
+  "devDependencies": {
+    "@solana/web3.js": "1.98.4",
+    "@types/node": "^22",
+    "typescript": "^5.9.3",
+    "vitest": "^3"
+  }
+}

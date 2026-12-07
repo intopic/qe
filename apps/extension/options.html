@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="sq">
+<head>
+<meta charset="utf-8">
+<title>SOL-12 Guard · Cilësimet</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 0; padding: 16px; width: 380px; color: #111827; }
+  h1 { font-size: 16px; margin: 0 0 12px; }
+  fieldset { border: 1px solid #e5e7eb; border-radius: 10px; margin: 0 0 12px; padding: 8px 12px 12px; }
+  legend { font-weight: 600; padding: 0 4px; }
+  label { display: block; margin-top: 8px; font-size: 12px; color: #374151; }
+  input[type=text], input[type=number], select { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid #d1d5db; border-radius: 6px; font: inherit; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 0; background: #111827; color: #fff; cursor: pointer; }
+  #saved { color: #16a34a; margin-left: 8px; }
+  #error { color: #dc2626; white-space: pre-line; margin: 0 0 10px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>SOL-12 Guard MVP</h1>
+<div class="row"><input type="checkbox" id="enabled"><label for="enabled" style="margin:0">Mbrojtja aktive</label></div>
+<label>Slippage (bps) për tokenat që merrni</label><input type="number" id="slippageBps" min="0" max="1000">
+<label>Rrjeti për portofolat që s'e tregojnë (window.solana)</label>
+<select id="defaultNetwork"><option value="mainnet">Mainnet</option><option value="devnet">Devnet</option><option value="localnet">Localnet</option></select>
+<div id="nets"></div>
+<div id="error" role="alert" hidden></div>
+<button id="save">Ruaj</button><span id="saved" hidden>U ruajt</span>
+<script src="options.js"></script>
+</body>
+</html>

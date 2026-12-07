@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="sq">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOL-12 Guard — Demo Devnet</title>
+<style>
+  :root { --bg:#f6f7fb; --fg:#111827; --muted:#6b7280; --card:#fff; --line:#e5e7eb; --ok:#16a34a; --warn:#d97706; --bad:#dc2626; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0b1020; --fg:#f3f4f6; --muted:#9ca3af; --card:#111827; --line:#1f2937; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif; }
+  main { max-width: 880px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 4px; } h2 { font-size: 17px; margin: 0 0 6px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; margin-bottom:20px; }
+  .bar .grow { flex:1; }
+  .pill { font-size:12px; padding:2px 8px; border-radius:999px; border:1px solid var(--line); color:var(--muted); }
+  .grid { display:grid; gap:14px; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); }
+  .test { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; display:flex; flex-direction:column; gap:8px; }
+  .test p { margin:0; color:var(--muted); font-size:14px; flex:1; }
+  .test.attack { border-color: color-mix(in srgb, var(--bad) 45%, var(--line)); }
+  button { font:inherit; border-radius:8px; padding:9px 14px; border:1px solid var(--fg); background:var(--fg); color:var(--bg); cursor:pointer; }
+  button.secondary { background:transparent; color:var(--fg); border-color:var(--line); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  #log { margin-top:22px; display:flex; flex-direction:column; gap:10px; }
+  .entry { background:var(--card); border:1px solid var(--line); border-left:5px solid var(--muted); border-radius:10px; padding:10px 14px; font-size:14px; }
+  .entry.ok { border-left-color:var(--ok); } .entry.warn { border-left-color:var(--warn); } .entry.bad { border-left-color:var(--bad); }
+  .entry b { display:block; margin-bottom:2px; } .entry a { color:inherit; }
+  code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .switch { display:flex; gap:6px; align-items:center; font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SOL-12 Guard · Demo live</h1>
+  <p class="sub">Tre prova reale në <span id="cluster">Devnet</span>. Roja on-chain ngjitet në fund të çdo transaksioni dhe e anulon atë nëse ekzekutimi real del jashtë asaj që pranuat.</p>
+
+  <div class="bar">
+    <button id="connect">Lidh portofolin</button>
+    <span id="wallet" class="grow pill">Pa portofol</span>
+    <span id="balance" class="pill">— SOL</span>
+    <label class="switch"><input type="checkbox" id="protect" checked> Mbrojtja SOL-12</label>
+    <span id="ext" class="pill" hidden>Extension aktiv</span>
+  </div>
+
+  <div class="grid">
+    <section class="test">
+      <h2>Test 1 · Pagesë normale</h2>
+      <p>Dërgon 0.05 SOL. Duhet të kalojë 🟢 me roje on-chain.</p>
+      <button data-test="1" disabled>Paguaj 0.05 SOL</button>
+    </section>
+    <section class="test">
+      <h2>Test 2 · Swap SOL → Test-USDC</h2>
+      <p>0.1 SOL → 15 Test-USDC me 0.5% slippage. Krijon ATA-n tuaj të re. Duhet të kalojë 🟢.</p>
+      <button data-test="2" disabled>Swap 0.1 SOL</button>
+    </section>
+    <section class="test attack">
+      <h2>Test 3 · Drainer bait-and-switch</h2>
+      <p>Simulimi tregon -0.01 SOL. Pas nënshkrimit, kontrata "armohet" dhe përpiqet të marrë 0.5 SOL. Me mbrojtjen ON, Solana e anulon (SolBalanceBelowFloor).</p>
+      <button data-test="3" disabled>Provo sulmin</button>
+    </section>
+  </div>
+
+  <div id="log"></div>
+</main>
+<script src="main.js"></script>
+</body>
+</html>

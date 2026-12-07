@@ -1,0 +1,8 @@
+target/
+node_modules/
+dist/
+*.so
+
+# Çelësat nuk hyjnë kurrë në git
+*-keypair.json
+deployer.json
