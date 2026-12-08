@@ -30,6 +30,8 @@ export interface BoundsInput {
   /** Llogaritë token të përdoruesit: gjendja para (null = s'ekzistonte) dhe pas simulimit (null = u mbyll). */
   tokens: { account: PublicKey; pre: TokenAccountState | null; post: TokenAccountState | null }[];
   slippageBps: number;
+  /** Swap exact-out: shuma që paguan përdoruesi mund të rritet deri në `slippageBps`. */
+  exactOut?: boolean;
   /** Marzhi për tarifat (base + priority + rritja e CU). */
   feeBuffer: bigint;
 }
@@ -48,8 +50,17 @@ export function receivedFloor(pre: bigint, post: bigint, slippageBps: number): b
   return pre + ((post - pre) * (10_000n - bps)) / 10_000n;
 }
 
+/** Exact-out: pagesa mund të rritet deri në `bps` mbi atë të simuluar → post - |Δ|·bps/10000. */
+export function spentFloor(pre: bigint, post: bigint, slippageBps: number): bigint {
+  if (post >= pre) return post;
+  const bps = BigInt(Math.min(10_000, Math.max(0, Math.floor(slippageBps))));
+  const extra = ((pre - post) * bps + 9_999n) / 10_000n;
+  return post > extra ? post - extra : 0n;
+}
+
 export function computeBounds(i: BoundsInput): BoundsResult {
-  const minPostLamports = i.postLamports > i.feeBuffer ? i.postLamports - i.feeBuffer : 0n;
+  const postSol = i.exactOut ? spentFloor(i.preLamports, i.postLamports, i.slippageBps) : i.postLamports;
+  const minPostLamports = postSol > i.feeBuffer ? postSol - i.feeBuffer : 0n;
   const diffs: TokenDiff[] = [];
   const checks: (TokenCheck & { changed: boolean })[] = [];
 
@@ -87,7 +98,7 @@ export function computeBounds(i: BoundsInput): BoundsResult {
     if (!t.post.closeAuthority || t.post.closeAuthority.equals(i.user)) flags |= TF_REQUIRE_NO_CLOSE_AUTH;
     checks.push({
       account: t.account,
-      minPostAmount: receivedFloor(pre, post, i.slippageBps),
+      minPostAmount: i.exactOut && post < pre ? spentFloor(pre, post, i.slippageBps) : receivedFloor(pre, post, i.slippageBps),
       flags,
       changed: pre !== post || !t.pre,
     });

@@ -1,3 +1,4 @@
+import { jupiterSlippage } from './jupiter';
 import { Buffer } from 'buffer';
 import {
   AddressLookupTableAccount,
@@ -154,6 +155,9 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
     topLevelIndex: i,
     inner: false,
   }));
+  // Kufiri i swap-it ndjek slippage-in e Jupiter-it kur ai është më i gjerë se cilësimi ynë.
+  const jup = jupiterSlippage(topLevel);
+  const swapSlippageBps = Math.max(slippageBps, jup?.slippageBps ?? 0);
   const isGuardIx = (ix: { programId: PublicKey }) => !!guardProgramId && ix.programId.equals(guardProgramId);
   const existingGuards = topLevel.filter(isGuardIx).length;
   const sizeBefore = serializedSize(message);
@@ -315,7 +319,8 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
     postLamports,
     userOwnedBySystem: (postUser?.owner ?? SYSTEM_PROGRAM_ID).equals(SYSTEM_PROGRAM_ID),
     tokens,
-    slippageBps,
+    slippageBps: swapSlippageBps,
+    exactOut: jup?.exactOut ?? false,
     feeBuffer,
   });
   const balanceDiff = { sol: { pre: preLamports, post: postLamports, delta: postLamports - preLamports }, tokens: bounds.diffs };
