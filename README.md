@@ -90,7 +90,7 @@ const result = await guardTransaction({
 |---|---|---|
 | 1 | Bait-and-switch SOL → `SolBalanceBelowFloor` | ✅ native + litesvm (SBF real) + Chrome E2E (faqja demo dhe extension) |
 | 2 | Bait-and-switch SPL + Token-2022 → `TokenBalanceBelowFloor` | ✅ native + litesvm |
-| 3 | Roja jo e fundit → `GuardNotLastInstruction` | ✅ native + litesvm |
+| 3 | Roja jo e fundit → `GuardNotLastInstruction` (përjashtim: pas rojes lejohen vetëm ix të Lighthouse `L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95`, që Phantom i shton si assertion) | ✅ native + litesvm |
 | 4 | Roja përmes CPI → `CpiInvocationForbidden` | ✅ native + litesvm |
 | 5 | Sysvar fals → `InvalidSysvarAccount` | ✅ native + litesvm |
 | 6 | PAINS 1–4 në top-level + CPI → 🔴 | ✅ SDK (jsonParsed, raw dhe CompiledInnerInstruction) + extension E2E (Assign) |

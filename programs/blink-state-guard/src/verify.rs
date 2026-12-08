@@ -21,6 +21,13 @@ pub const TOKEN_2022_ID: [u8; 32] = [
     0xb6, 0x1a, 0xfc, 0x4d, 0x83, 0xb9, 0x0d, 0x27, 0xfe, 0xbd, 0xf9, 0x28, 0xd8, 0xa1, 0x8b, 0xfc,
 ];
 
+/// L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95 — Lighthouse (Phantom e shton pas transaksionit si assertion).
+/// I vetmi program që lejohet pas rojes kur kërkohet GF_CHECK_LAST_IX: vetëm bën assert, s'lëviz fonde.
+pub const LIGHTHOUSE_ID: [u8; 32] = [
+    4, 223, 173, 121, 98, 255, 177, 221, 146, 93, 10, 159, 181, 230, 208, 12,
+    230, 25, 91, 168, 187, 58, 145, 253, 7, 239, 152, 96, 197, 233, 123, 184,
+];
+
 /// Stack height kur programi thirret direkt nga transaksioni (jo nga CPI).
 pub const TRANSACTION_LEVEL_STACK_HEIGHT: u64 = 1;
 
@@ -78,18 +85,31 @@ fn check_position(sysvar_data: &[u8], program_id: &[u8; 32], require_last: bool)
     if current >= total {
         return Err(GuardError::InvalidSysvarAccount);
     }
-    if require_last && current + 1 != total {
-        return Err(GuardError::GuardNotLastInstruction);
+    if require_last {
+        // Pas rojes lejohen vetëm instruksione Lighthouse (assertion të wallet-it, p.sh. Phantom).
+        for i in current + 1..total {
+            if ix_program_id(sysvar_data, i)? != &LIGHTHOUSE_ID {
+                return Err(GuardError::GuardNotLastInstruction);
+            }
+        }
     }
     // Program id i instruksionit top-level aktual duhet të jetë vetë roja.
-    let ix_off = u16_at(sysvar_data, 2 + current * 2)? as usize;
+    if ix_program_id(sysvar_data, current)? == program_id {
+        Ok(())
+    } else {
+        Err(GuardError::CpiInvocationForbidden)
+    }
+}
+
+/// Program id i instruksionit top-level `i` nga Sysvar Instructions.
+fn ix_program_id(sysvar_data: &[u8], i: usize) -> Result<&[u8; 32], GuardError> {
+    let ix_off = u16_at(sysvar_data, 2 + i * 2)? as usize;
     let n_accts = u16_at(sysvar_data, ix_off)? as usize;
     let pid_off = ix_off + 2 + n_accts * 33;
-    match sysvar_data.get(pid_off..pid_off + 32) {
-        Some(pid) if pid == program_id => Ok(()),
-        Some(_) => Err(GuardError::CpiInvocationForbidden),
-        None => Err(GuardError::InvalidSysvarAccount),
-    }
+    sysvar_data
+        .get(pid_off..pid_off + 32)
+        .and_then(|b| b.try_into().ok())
+        .ok_or(GuardError::InvalidSysvarAccount)
 }
 
 /// Verifikimi i plotë i `AssertPostState`.

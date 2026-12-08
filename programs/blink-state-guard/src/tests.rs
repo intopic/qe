@@ -122,6 +122,16 @@ fn guard_not_last_reverts() {
     assert_eq!(run(&[user(10), sys], &encode(ALL_GF, 0, &[])), Err(E::GuardNotLastInstruction));
 }
 
+// Phantom shton Lighthouse pas rojes: lejohet. Çdo program tjetër pas Lighthouse jo.
+#[test]
+fn lighthouse_after_guard_allowed_others_not() {
+    assert_eq!(LIGHTHOUSE_ID, b58("L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95"));
+    let ok = sysvar_acct(sysvar_data(&[(OTHER_PROGRAM, 0), (PROGRAM, 2), (LIGHTHOUSE_ID, 3), (LIGHTHOUSE_ID, 1)], 1));
+    assert_eq!(run(&[user(10), ok], &encode(ALL_GF, 0, &[])), Ok(()));
+    let bad = sysvar_acct(sysvar_data(&[(PROGRAM, 2), (LIGHTHOUSE_ID, 3), (ATTACKER, 3)], 0));
+    assert_eq!(run(&[user(10), bad], &encode(ALL_GF, 0, &[])), Err(E::GuardNotLastInstruction));
+}
+
 // Kriteri 4: roja e thirrur brenda CPI (stack height 2), edhe kur top-level ix i fundit është i sulmuesit.
 #[test]
 fn cpi_invocation_reverts() {
