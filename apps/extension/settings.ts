@@ -14,7 +14,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultNetwork: 'devnet',
   networks: {
     mainnet: { rpcUrl: 'https://api.mainnet-beta.solana.com', guardProgramId: '' },
-    devnet: { rpcUrl: 'https://api.devnet.solana.com', guardProgramId: '' },
+    devnet: { rpcUrl: 'https://api.devnet.solana.com', guardProgramId: '9HNYzAc2znhQDuuN2zKvmhS9g6B8ByD4hnmq5yDJCrXV' },
     localnet: { rpcUrl: 'http://127.0.0.1:8899', guardProgramId: '' },
   },
 };
