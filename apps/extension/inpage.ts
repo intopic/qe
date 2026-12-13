@@ -1,6 +1,7 @@
 // Bota MAIN: ndërhyn mbi portofolat (window.solana / Phantom / Backpack / Solflare dhe Wallet Standard)
 // dhe kalon çdo transaksion përmes guardTransaction() para se të arrijë te portofoli.
 import { Connection, PublicKey, Transaction, VersionedTransaction } from '@solana/web3.js';
+import { FEE_RECIPIENT, feeLamports, SWAP_FEE_USD_CENTS } from './fee';
 import { guardTransaction, GuardResult } from '../../packages/guard-mvp/src/guard';
 import { showGuardCard } from '../shared/card';
 import { DEFAULT_SETTINGS, Network, networkFromChain, Settings } from './settings';
@@ -60,6 +61,11 @@ function install() {
     return run;
   };
 
+  const swapFeeFor = (n: Network, s: Settings) => {
+    const lamports = feeLamports(SWAP_FEE_USD_CENTS, s.solPrice);
+    return FEE_RECIPIENT[n] && lamports ? { recipient: new PublicKey(FEE_RECIPIENT[n]), lamports } : undefined;
+  };
+
   /** network undefined → `defaultNetwork` lexohet nga cilësimet aktuale në çdo thirrje. */
   function protect(tx: AnyTx, user: PublicKey, network?: Network): Promise<AnyTx> {
     if (approved.has(messageKey(tx))) return Promise.resolve(tx);
@@ -75,6 +81,7 @@ function install() {
           connection: conn(net.rpcUrl),
           slippageBps: s.slippageBps,
           guardProgramId: net.guardProgramId ? new PublicKey(net.guardProgramId) : undefined,
+          swapFee: swapFeeFor(network ?? s.defaultNetwork, s),
         });
       } catch (e) {
         r = {

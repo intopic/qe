@@ -18,7 +18,7 @@ import {
   U64_MAX,
   WSOL_MINT,
 } from '../src/constants.js';
-import { guardTransaction } from '../src/guard.js';
+import { guardTransaction, isSwap } from '../src/guard.js';
 import {
   encodeAssertPostState,
   GF_CHECK_LAST_IX,
@@ -162,6 +162,30 @@ describe('Test 2 / Kriteri 7: swap SOL → token i ri (ATA e re) + WSOL i mbyllu
     // ALT ruhet; transaksioni mbetet v0.
     expect((r.guardedTx as VersionedTransaction).message.addressTableLookups.length).toBe(1);
     expect(r.analysisMs).toBeLessThan(15);
+
+    // Tarifa e shërbimit: swap → transferim fiks para rojes, kufiri SOL ulet me aq.
+    const feeTo = kp().publicKey;
+    const rf = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID, slippageBps: 50, swapFee: { recipient: feeTo, lamports: 300_000n } });
+    expect(rf.serviceFee).toEqual({ recipient: feeTo, lamports: 300_000n });
+    expect(rf.guarantees!.assert.minPostLamports).toBe(postUser - 50_000n - 200n - 300_000n);
+    const m = (rf.guardedTx as VersionedTransaction).message;
+    const keys = m.getAccountKeys({ addressLookupTableAccounts: [alt] });
+    const progs = m.compiledInstructions.map((ci) => keys.get(ci.programIdIndex)!.toBase58());
+    expect(progs.slice(-2)).toEqual([SystemProgram.programId.toBase58(), GUARD_ID.toBase58()]);
+  });
+});
+
+describe('Tarifa e swap-it', () => {
+  const d = (mint: string, delta: bigint) => ({ account: 'a', mint, programId: 'p', pre: 0n, post: 0n, delta, closed: false });
+  it('swap: SOL→token, token→SOL, token→token', () => {
+    expect(isSwap([d('USDC', 150n)], 5n * SOL, 4n * SOL)).toBe(true);
+    expect(isSwap([d('USDC', -150n)], 4n * SOL, 5n * SOL)).toBe(true);
+    expect(isSwap([d('USDC', -150n), d('BONK', 9n)], SOL, SOL - 5_000n)).toBe(true);
+  });
+  it('jo swap: pagesë SOL, transferim token, ATA e re pa dhënë asgjë', () => {
+    expect(isSwap([], 5n * SOL, 4n * SOL)).toBe(false);
+    expect(isSwap([d('USDC', -150n)], SOL, SOL - 5_000n)).toBe(false);
+    expect(isSwap([d('USDC', 150n)], SOL, SOL - 2_044_280n)).toBe(false);
   });
 });
 

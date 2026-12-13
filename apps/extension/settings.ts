@@ -6,6 +6,8 @@ export interface Settings {
   /** Rrjeti për portofolat legacy (window.solana) që nuk tregojnë chain-in. */
   defaultNetwork: Network;
   networks: Record<Network, { rpcUrl: string; guardProgramId: string }>;
+  /** Vetëm në kohë ekzekutimi (nga background), nuk ruhet nga options. */
+  solPrice?: { usd: number; ts: number };
 }
 
 export const DEFAULT_SETTINGS: Settings = {

@@ -34,7 +34,7 @@ const TITLES = { SAFE: 'Protected On-Chain', WARN: 'Kujdes', BLOCKED: 'Bllokuar 
 export function formatSol(lamports: bigint): string {
   const neg = lamports < 0n;
   const v = neg ? -lamports : lamports;
-  const s = `${v / 1_000_000_000n}.${(v % 1_000_000_000n).toString().padStart(9, '0').slice(0, 4)}`;
+  const s = `${v / 1_000_000_000n}.${(v % 1_000_000_000n).toString().padStart(9, '0').slice(0, v < 10_000_000n ? 6 : 4)}`;
   return `${neg ? '-' : ''}${s}`;
 }
 
@@ -90,6 +90,9 @@ export function showGuardCard(r: GuardResult<never>, info?: TokenInfo): Promise<
     const body = root.getElementById('body')!;
     if (status === 'SAFE' || r.guardAttached) {
       body.append(el('div', `Roja SOL-12 u ngjit (+${r.guarantees?.addedBytes ?? 0} B). Garanci on-chain:`), list(guaranteeLines(r, info)));
+    }
+    if (r.serviceFee) {
+      body.append(el('div', `Tarifa SOL-12 për swap: ${formatSol(r.serviceFee.lamports)} SOL (~$0.05), e përfshirë më sipër.`));
     }
     if (findings.length) body.append(list(findings.map((f) => f.message)));
     if (status === 'WARN') {

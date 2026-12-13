@@ -33,26 +33,36 @@ async function main() {
     return { sig, err: c.value.err };
   };
   const link = (sig: string) => `[${sig.slice(0, 12)}…](https://explorer.solana.com/tx/${sig}?cluster=devnet)`;
+  // Tarifa $0.05 te swap-et: marrës i ri (i mbushur me rent që ta pranojë transferimin), tarifë fikse në test.
+  const feeTo = Keypair.generate().publicKey;
+  const FEE = 300_000n;
+  await send(await build([SystemProgram.transfer({ fromPubkey: user, toPubkey: feeTo, lamports: 1_000_000 })]));
+  const feeBal = () => conn.getBalance(feeTo).then(BigInt);
   const guarded = async (ixs: TransactionInstruction[]) => {
-    const r = await guardTransaction({ transaction: await build(ixs), userPubkey: user, connection: conn, guardProgramId: guardId, slippageBps: 50 });
+    const r = await guardTransaction({ transaction: await build(ixs), userPubkey: user, connection: conn, guardProgramId: guardId, slippageBps: 50, swapFee: { recipient: feeTo, lamports: FEE } });
     return r;
   };
 
-  // Test 1: pagesë 0.05 SOL
+  // Test 1: pagesë 0.05 SOL (pa tarifë)
   {
+    const f0 = await feeBal();
     const r = await guarded([SystemProgram.transfer({ fromPubkey: user, toPubkey: demoAddresses(demoId).vault, lamports: SOL / 20n })]);
     const s = r.guardAttached ? await send(r.guardedTx as VersionedTransaction) : null;
-    row('Test 1: pagesë 0.05 SOL', r.status === 'SAFE' && !!s && !s.err, s ? `${r.status}, ${link(s.sig)}` : r.status);
+    const fee = (await feeBal()) - f0;
+    row('Test 1: pagesë 0.05 SOL', r.status === 'SAFE' && !!s && !s.err && !r.serviceFee && fee === 0n,
+      s ? `${r.status}, tarifë ${fee} lamports, ${link(s.sig)}` : r.status);
   }
   // Test 2: swap 0.1 SOL → 15 Test-USDC (ATA e re herën e parë)
   {
     const a = demoAddresses(demoId, user);
     const before = await conn.getTokenAccountBalance(a.userAta!).then((b) => BigInt(b.value.amount)).catch(() => 0n);
+    const f0 = await feeBal();
     const r = await guarded([createAtaIdempotentIx(user, user, a.mint), demoSwapIx(demoId, user, SOL / 10n)]);
     const s = r.guardAttached ? await send(r.guardedTx as VersionedTransaction) : null;
     const after = await conn.getTokenAccountBalance(a.userAta!).then((b) => BigInt(b.value.amount)).catch(() => 0n);
-    row('Test 2: swap 0.1 SOL → Test-USDC', r.status === 'SAFE' && !!s && !s.err && after - before === 15_000_000n,
-      s ? `${r.status}, +${Number(after - before) / 1e6} Test-USDC, ${link(s.sig)}` : r.status);
+    const fee = (await feeBal()) - f0;
+    row('Test 2: swap 0.1 SOL → Test-USDC', r.status === 'SAFE' && !!s && !s.err && after - before === 15_000_000n && fee === FEE,
+      s ? `${r.status}, +${Number(after - before) / 1e6} Test-USDC, tarifë ${Number(fee) / 1e9} SOL, ${link(s.sig)}` : r.status);
   }
   // Test 3: drainer bait-and-switch → revert SolBalanceBelowFloor
   {

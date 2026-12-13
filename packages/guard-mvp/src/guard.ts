@@ -10,6 +10,7 @@ import {
   TransactionMessage,
   VersionedMessage,
   VersionedTransaction,
+  SystemProgram,
 } from '@solana/web3.js';
 import {
   COMPUTE_BUDGET_PROGRAM_ID,
@@ -42,6 +43,11 @@ export interface GuardOptions<T extends Transaction | VersionedTransaction> {
   guardProgramId?: PublicKey;
   /** Default 50_000 lamports. */
   feeSafetyBuffer?: bigint;
+  /**
+   * Tarifa fikse e shërbimit, vetëm kur transaksioni është swap (përdoruesi jep një aset dhe merr një tjetër).
+   * Shtohet si transferim SOL para rojes dhe shfaqet te karta. Pagesat e thjeshta janë falas.
+   */
+  swapFee?: { recipient: PublicKey; lamports: bigint };
 }
 
 export type GuardStatus = 'SAFE' | 'WARN' | 'BLOCKED';
@@ -55,6 +61,8 @@ export interface GuardResult<T extends Transaction | VersionedTransaction> {
   guardAttached: boolean;
   /** Kufijtë që garanton roja on-chain (kur është ngjitur). */
   guarantees?: { assert: AssertPostState; maxSolOut: bigint; payloadBytes: number; addedBytes: number };
+  /** Tarifa e shërbimit që u shtua (vetëm te swap-et, kur u ngjit roja). */
+  serviceFee?: { recipient: PublicKey; lamports: bigint };
   /** Rritja e CU-së e aplikuar (nëse kishte SetComputeUnitLimit). */
   computeUnitLimit?: { before: number; after: number };
   txSize: { before: number; after: number };
@@ -369,27 +377,40 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
   // Asnjëherë dy roje: një roje ekzistuese (p.sh. nga dApp-i, me kufij që s'i kemi llogaritur ne)
   // zëvendësohet me rojën me kufijtë e simulimit tonë.
   const withoutGuards = instructions.filter((ix) => !isGuardIx(ix));
-  withoutGuards.push(createGuardInstruction(guardProgramId, user, bounds.assert));
-  const newMsg = new TransactionMessage({
-    payerKey: decompiled.payerKey,
-    recentBlockhash: decompiled.recentBlockhash,
-    instructions: withoutGuards,
-  });
-
-  let guardedMsg: VersionedMessage;
-  try {
+  const legacyMessage = isLegacy || (tx as VersionedTransaction).version === 'legacy';
+  const fee =
+    opts.swapFee && opts.swapFee.lamports > 0n && !opts.swapFee.recipient.equals(user) && isSwap(bounds.diffs, preLamports, postLamports)
+      ? opts.swapFee
+      : undefined;
+  const build = (withFee: boolean) => {
+    const assert = withFee && fee
+      ? { ...bounds.assert, minPostLamports: bounds.assert.minPostLamports > fee.lamports ? bounds.assert.minPostLamports - fee.lamports : 0n }
+      : bounds.assert;
+    const ixs = [...withoutGuards];
+    if (withFee && fee) ixs.push(SystemProgram.transfer({ fromPubkey: user, toPubkey: fee.recipient, lamports: fee.lamports }));
+    ixs.push(createGuardInstruction(guardProgramId, user, assert));
+    const m = new TransactionMessage({ payerKey: decompiled.payerKey, recentBlockhash: decompiled.recentBlockhash, instructions: ixs });
     // Një VersionedTransaction me mesazh legacy (p.sh. nga Wallet Standard) mbetet legacy.
-    const legacyMessage = isLegacy || (tx as VersionedTransaction).version === 'legacy';
-    guardedMsg = legacyMessage ? newMsg.compileToLegacyMessage() : newMsg.compileToV0Message(alts);
+    const msg = legacyMessage ? m.compileToLegacyMessage() : m.compileToV0Message(alts);
+    return { msg, assert, size: serializedSize(msg) };
+  };
+
+  let built: ReturnType<typeof build>;
+  try {
+    built = build(!!fee);
+    // Mbrojtja ka përparësi: nëse tarifa s'futet në 1232 B, roja ngjitet pa tarifë.
+    if (fee && built.size > PACKET_DATA_SIZE) built = build(false);
   } catch (e) {
     warn('GUARD_COMPILE_FAILED', `Roja nuk u ngjit dot: ${(e as Error).message}`);
     return finish(tx, false);
   }
-  const sizeAfter = serializedSize(guardedMsg);
+  const guardedMsg = built.msg;
+  const sizeAfter = built.size;
   if (sizeAfter > PACKET_DATA_SIZE) {
     warn('TX_SIZE_LIMIT', `Transaksioni është në limit ${PACKET_DATA_SIZE} B (do bëhej ${sizeAfter} B me rojën). U verifikua me PAINS + simulim, por Roja On-Chain s'mund të ngjitet.`);
     return finish(tx, false);
   }
+  const feeCharged = fee && built.assert !== bounds.assert ? fee : undefined;
 
   let guardedTx: T;
   if (isLegacy) {
@@ -404,12 +425,28 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
   }
   return finish(guardedTx, true, {
     computeUnitLimit: cuInfo,
+    serviceFee: feeCharged,
     txSize: { before: sizeBefore, after: sizeAfter },
     guarantees: {
-      assert: bounds.assert,
-      maxSolOut: preLamports > bounds.assert.minPostLamports ? preLamports - bounds.assert.minPostLamports : 0n,
-      payloadBytes: encodeAssertPostState(bounds.assert).length,
+      assert: built.assert,
+      maxSolOut: preLamports > built.assert.minPostLamports ? preLamports - built.assert.minPostLamports : 0n,
+      payloadBytes: encodeAssertPostState(built.assert).length,
       addedBytes: sizeAfter - sizeBefore,
     },
   });
+}
+
+/** Lëvizje SOL nën këtë prag (tarifa, rent i ATA-ve) nuk llogaritet si "jep/merr SOL". */
+export const SWAP_SOL_THRESHOLD = 10_000_000n; // 0.01 SOL
+
+/** Swap = përdoruesi jep një aset dhe merr një aset tjetër (SOL numërohet si aset). */
+export function isSwap(diffs: TokenDiff[], preLamports: bigint, postLamports: bigint): boolean {
+  const net = new Map<string, bigint>();
+  for (const d of diffs) net.set(d.mint, (net.get(d.mint) ?? 0n) + d.delta);
+  const solDelta = postLamports - preLamports;
+  const gives = [...net].filter(([, v]) => v < 0n).map(([m]) => m);
+  const gets = [...net].filter(([, v]) => v > 0n).map(([m]) => m);
+  if (solDelta < -SWAP_SOL_THRESHOLD) gives.push('SOL');
+  if (solDelta > SWAP_SOL_THRESHOLD) gets.push('SOL');
+  return gives.some((g) => gets.some((r) => r !== g));
 }

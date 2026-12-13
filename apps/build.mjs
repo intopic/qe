@@ -39,6 +39,7 @@ const builds = [
   { entryPoints: ['extension/content.ts'], outfile: 'dist/extension/content.js', inject: [] },
   { entryPoints: ['extension/inpage.ts'], outfile: 'dist/extension/inpage.js' },
   { entryPoints: ['extension/options.ts'], outfile: 'dist/extension/options.js', inject: [] },
+  { entryPoints: ['extension/background.ts'], outfile: 'dist/extension/background.js', inject: [] },
 ];
 // Skripti i inicializimit për Node (pas deploy-it).
 for (const name of ['init-demo', 'devnet-e2e']) {

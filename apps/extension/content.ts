@@ -9,8 +9,9 @@ declare const chrome: any;
 const ports = new Set<MessagePort>();
 
 async function load(): Promise<Settings> {
-  const { settings } = await chrome.storage.local.get('settings');
-  return mergeSettings(settings);
+  const { settings, solPrice } = await chrome.storage.local.get(['settings', 'solPrice']);
+  chrome.runtime.sendMessage({ type: 'sol12:price' }).catch?.(() => undefined); // rifreskon çmimin nëse është i vjetër
+  return { ...mergeSettings(settings), solPrice };
 }
 
 window.addEventListener('message', async (e: MessageEvent) => {
