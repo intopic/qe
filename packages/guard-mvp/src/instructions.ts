@@ -1,7 +1,6 @@
 import { PublicKey } from '@solana/web3.js';
 import bs58 from 'bs58';
 import {
-  COMPUTE_BUDGET_PROGRAM_ID,
   STAKE_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
 } from './constants.js';
@@ -239,8 +238,4 @@ function fromParsed(p: PublicKey, type: string, i: Record<string, unknown>): IxE
     }
   }
   return [];
-}
-
-export function isComputeBudget(p: PublicKey) {
-  return p.equals(COMPUTE_BUDGET_PROGRAM_ID);
 }

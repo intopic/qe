@@ -18,7 +18,7 @@ import {
   U64_MAX,
   WSOL_MINT,
 } from '../src/constants.js';
-import { guardTransaction, isSwap } from '../src/guard.js';
+import { guardTransaction } from '../src/guard.js';
 import {
   encodeAssertPostState,
   GF_CHECK_LAST_IX,
@@ -29,7 +29,7 @@ import {
   TF_REQUIRE_USER_OWNER,
 } from '../src/encode.js';
 import { receivedFloor } from '../src/bounds.js';
-import { Acct, BLOCKHASH, cuLimit, cuPrice, GUARD_ID, kp, MockConnection, SOL, sysAcct, tokenAcct } from './helpers.js';
+import { Acct, BLOCKHASH, cuLimit, cuPrice, GUARD_CONFIG, GUARD_ID, guardConfigAcct, kp, MockConnection, PROTECTION_FEE, SOL, sysAcct, TREASURY, tokenAcct } from './helpers.js';
 
 const ALL_TF = TF_REQUIRE_USER_OWNER | TF_REQUIRE_NO_DELEGATE | TF_REQUIRE_NO_CLOSE_AUTH;
 
@@ -100,14 +100,14 @@ describe('Test 1: pagesë normale 0.05 SOL', () => {
       expect(g.programId.equals(GUARD_ID)).toBe(true);
       expect(g.data.length).toBe(11);
       expect(g.data.readBigUInt64LE(2)).toBe(post - 50_000n);
-      expect(r.guarantees!.maxSolOut).toBe(SOL / 20n + 5_000n + 50_000n);
+      expect(r.guarantees!.maxSolOut).toBe(SOL / 20n + 5_000n + 50_000n + PROTECTION_FEE);
       expect(r.guardedTx!.constructor).toBe(tx.constructor);
     });
   }
 });
 
 describe('Test 2 / Kriteri 7: swap SOL → token i ri (ATA e re) + WSOL i mbyllur te user-i', () => {
-  it('🟢 SAFE, CU +2000, ATA e re në token_checks, WSOL allow_closed', async () => {
+  it('🟢 SAFE, CU +3000, ATA e re në token_checks, WSOL allow_closed', async () => {
     const user = kp().publicKey;
     const dex = kp().publicKey;
     const usdcMint = kp().publicKey;
@@ -150,45 +150,22 @@ describe('Test 2 / Kriteri 7: swap SOL → token i ri (ATA e re) + WSOL i mbyllu
     const r = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID, slippageBps: 50 });
     expect(r.painsFindings).toEqual([]);
     expect(r.status).toBe('SAFE');
-    expect(r.computeUnitLimit).toEqual({ before: 180_000, after: 182_000 });
+    expect(r.computeUnitLimit).toEqual({ before: 180_000, after: 183_000 });
     const a = r.guarantees!.assert;
     // ATA e re: +149.25 USDC minimumi; WSOL: lejohet vetëm mbyllja.
     const byKey = new Map(a.tokenChecks.map((c) => [c.account.toBase58(), c]));
     expect(byKey.get(ata.toBase58())).toMatchObject({ minPostAmount: 149_250_000n, flags: ALL_TF });
     expect(byKey.get(wsol.toBase58())).toMatchObject({ minPostAmount: 0n, flags: TF_ALLOW_CLOSED_IF_ZERO | ALL_TF });
-    // Buffer i tarifës përfshin priority fee shtesë për +2000 CU (100_000 µL · 2000 / 1e6 = 200).
-    expect(a.minPostLamports).toBe(postUser - 50_000n - 200n);
+    // Buffer i tarifës përfshin priority fee shtesë për +3000 CU (100_000 µL · 3000 / 1e6 = 300).
+    expect(a.minPostLamports).toBe(postUser - 50_000n - 300n);
     expect(r.guarantees!.payloadBytes).toBe(31);
     // ALT ruhet; transaksioni mbetet v0.
     expect((r.guardedTx as VersionedTransaction).message.addressTableLookups.length).toBe(1);
     expect(r.analysisMs).toBeLessThan(15);
 
-    // Tarifa e shërbimit: swap → transferim fiks para rojes, kufiri SOL ulet me aq.
-    const feeTo = kp().publicKey;
-    const rf = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID, slippageBps: 50, serviceFee: { recipient: feeTo, lamports: 300_000n } });
-    expect(rf.serviceFee).toEqual({ recipient: feeTo, lamports: 300_000n });
-    expect(rf.guarantees!.assert.minPostLamports).toBe(postUser - 50_000n - 200n - 300_000n);
-    const m = (rf.guardedTx as VersionedTransaction).message;
-    const keys = m.getAccountKeys({ addressLookupTableAccounts: [alt] });
-    const progs = m.compiledInstructions.map((ci) => keys.get(ci.programIdIndex)!.toBase58());
-    expect(progs.slice(-2)).toEqual([SystemProgram.programId.toBase58(), GUARD_ID.toBase58()]);
-    // onlySwaps: swap-i paguan njësoj.
-    const rs = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID, serviceFee: { recipient: feeTo, lamports: 1n, onlySwaps: true } });
-    expect(rs.serviceFee?.lamports).toBe(1n);
-  });
-});
-
-describe('Tarifa e swap-it', () => {
-  const d = (mint: string, delta: bigint) => ({ account: 'a', mint, programId: 'p', pre: 0n, post: 0n, delta, closed: false });
-  it('swap: SOL→token, token→SOL, token→token', () => {
-    expect(isSwap([d('USDC', 150n)], 5n * SOL, 4n * SOL)).toBe(true);
-    expect(isSwap([d('USDC', -150n)], 4n * SOL, 5n * SOL)).toBe(true);
-    expect(isSwap([d('USDC', -150n), d('BONK', 9n)], SOL, SOL - 5_000n)).toBe(true);
-  });
-  it('jo swap: pagesë SOL, transferim token, ATA e re pa dhënë asgjë', () => {
-    expect(isSwap([], 5n * SOL, 4n * SOL)).toBe(false);
-    expect(isSwap([d('USDC', -150n)], SOL, SOL - 5_000n)).toBe(false);
-    expect(isSwap([d('USDC', 150n)], SOL, SOL - 2_044_280n)).toBe(false);
+    // Tarifa on-chain: roja e merr vetë pasi kontrollet kalojnë; humbja maksimale e përfshin.
+    expect(r.protectionFee).toBe(PROTECTION_FEE);
+    expect(r.guarantees!.maxSolOut).toBe(5n * SOL - a.minPostLamports + PROTECTION_FEE);
   });
 });
 
@@ -354,16 +331,16 @@ describe('Kriteri 9: limiti 1232 B dhe CU', () => {
     expect(r.guardedTx).toBe(tx);
   });
 
-  it('SetComputeUnitLimit i ngushtë → +2000 CU', async () => {
+  it('SetComputeUnitLimit i ngushtë → +3000 CU', async () => {
     const user = kp().publicKey;
     const tx = v0(user, [cuLimit(1_000), SystemProgram.transfer({ fromPubkey: user, toPubkey: kp().publicKey, lamports: 1n })]);
     const conn = new MockConnection(new Map([[user.toBase58(), sysAcct(SOL)]]), { post: new Map() });
     const r = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID });
     expect(r.status).toBe('SAFE');
-    expect(r.computeUnitLimit).toEqual({ before: 1_000, after: 3_000 });
+    expect(r.computeUnitLimit).toEqual({ before: 1_000, after: 4_000 });
     const m = (r.guardedTx as VersionedTransaction).message;
     const cb = m.compiledInstructions[0]!;
-    expect(Buffer.from(cb.data).readUInt32LE(1)).toBe(3_000);
+    expect(Buffer.from(cb.data).readUInt32LE(1)).toBe(4_000);
     // Roja është e fundit dhe merr sysvar-in.
     const last = m.compiledInstructions[m.compiledInstructions.length - 1]!;
     const keys = m.staticAccountKeys;
@@ -576,5 +553,44 @@ describe('VersionedTransaction me mesazh legacy', () => {
     const r = await guardTransaction({ transaction: vtx, userPubkey: user, guardProgramId: GUARD_ID, connection: new MockConnection(new Map([[user.toBase58(), sysAcct(SOL)]]), { post: new Map() }) });
     expect(r.guardAttached).toBe(true);
     expect((r.guardedTx as VersionedTransaction).version).toBe('legacy');
+  });
+});
+
+describe('Konfigurimi on-chain i rojes', () => {
+  const payment = () => {
+    const user = kp().publicKey;
+    const to = kp().publicKey;
+    const tx = new Transaction({ feePayer: user, recentBlockhash: BLOCKHASH }).add(SystemProgram.transfer({ fromPubkey: user, toPubkey: to, lamports: SOL / 20n }));
+    const pre = new Map<string, Acct>([[user.toBase58(), sysAcct(2n * SOL)]]);
+    const post = new Map<string, Acct | null>([[user.toBase58(), sysAcct(2n * SOL - SOL / 20n - 5_000n)]]);
+    return { user, tx, pre, post };
+  };
+
+  it('roja merr llogaritë e tarifës në rendin e programit; user është writable', async () => {
+    const { user, tx, pre, post } = payment();
+    const r = await guardTransaction({ transaction: tx, userPubkey: user, connection: new MockConnection(pre, { post }), guardProgramId: GUARD_ID });
+    expect(r.status).toBe('SAFE');
+    const guard = (r.guardedTx as Transaction).instructions.at(-1)!;
+    expect(guard.programId.equals(GUARD_ID)).toBe(true);
+    expect(guard.keys.slice(0, 5).map((k) => [k.pubkey.toBase58(), k.isSigner, k.isWritable])).toEqual([
+      [user.toBase58(), true, true],
+      ['Sysvar1nstructions1111111111111111111111111', false, false],
+      [GUARD_CONFIG.toBase58(), false, false],
+      [TREASURY.toBase58(), false, true],
+      ['11111111111111111111111111111111', false, false],
+    ]);
+  });
+
+  it("pa konfigurim (ose me pronar të huaj) roja s'ngjitet dhe s'paguhet asgjë", async () => {
+    for (const cfg of [null, guardConfigAcct(PROTECTION_FEE, kp().publicKey)]) {
+      const { user, tx, pre, post } = payment();
+      const conn = new MockConnection(pre, { post });
+      if (cfg) conn.state.set(GUARD_CONFIG.toBase58(), cfg);
+      else conn.state.delete(GUARD_CONFIG.toBase58());
+      const r = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID });
+      expect(r.guardAttached).toBe(false);
+      expect(r.protectionFee).toBeUndefined();
+      expect(r.painsFindings.map((f) => f.code)).toContain('GUARD_CONFIG_MISSING');
+    }
   });
 });

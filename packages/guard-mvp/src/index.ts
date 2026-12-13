@@ -5,4 +5,5 @@ export * from './instructions.js';
 export * from './pains.js';
 export * from './bounds.js';
 export * from './guard.js';
-export * from './jupiter';
+export * from './jupiter.js';
+export * from './config.js';

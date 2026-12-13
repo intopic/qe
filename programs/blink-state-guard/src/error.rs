@@ -36,6 +36,16 @@ pub enum GuardError {
     UnexpectedCloseAuthority = 0x120D,
     /// account_idx tregon jashtë listës së llogarive.
     InvalidAccountIndex = 0x120E,
+    /// Llogaria e konfigurimit nuk është e këtij programi ose ka format të pavlefshëm.
+    InvalidConfigAccount = 0x120F,
+    /// Llogaria e tarifave nuk përputhet me konfigurimin ose s'është rent-exempt.
+    InvalidTreasuryAccount = 0x1210,
+    /// Llogaria e System Program mungon ose është e gabuar.
+    InvalidSystemProgram = 0x1211,
+    /// Nënshkruesi nuk është admini (ose upgrade authority për inicializimin).
+    UnauthorizedAdmin = 0x1212,
+    /// Tarifa e kërkuar është mbi `MAX_FEE_LAMPORTS`.
+    FeeTooHigh = 0x1213,
 }
 
 impl From<GuardError> for ProgramError {

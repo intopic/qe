@@ -1,16 +1,13 @@
-import { jupiterSlippage } from './jupiter';
 import { Buffer } from 'buffer';
 import {
   AddressLookupTableAccount,
   Connection,
-  MessageV0,
   PublicKey,
   Transaction,
   TransactionInstruction,
   TransactionMessage,
   VersionedMessage,
   VersionedTransaction,
-  SystemProgram,
 } from '@solana/web3.js';
 import {
   COMPUTE_BUDGET_PROGRAM_ID,
@@ -29,6 +26,8 @@ import { decodeInner, decodeRaw, LocatedEvent, RawIx } from './instructions.js';
 import { PainsFinding, runPains } from './pains.js';
 import { computeBounds, TokenDiff } from './bounds.js';
 import { AssertPostState, createGuardInstruction, encodeAssertPostState } from './encode.js';
+import { jupiterSlippage } from './jupiter.js';
+import { GuardConfig, guardConfigAddress, parseGuardConfig } from './config.js';
 
 /** Vetëm metodat RPC që përdor SDK-ja (lehtëson mock-et dhe përshtatjen me portofola). */
 export type GuardConnection = Pick<Connection, 'getMultipleAccountsInfo' | 'getAddressLookupTable' | 'simulateTransaction'>;
@@ -43,11 +42,6 @@ export interface GuardOptions<T extends Transaction | VersionedTransaction> {
   guardProgramId?: PublicKey;
   /** Default 50_000 lamports. */
   feeSafetyBuffer?: bigint;
-  /**
-   * Tarifa fikse e shërbimit për çdo transaksion të mbrojtur (kur ngjitet roja).
-   * Shtohet si transferim SOL para rojes dhe shfaqet te karta. `onlySwaps` e kufizon te swap-et.
-   */
-  serviceFee?: { recipient: PublicKey; lamports: bigint; onlySwaps?: boolean };
 }
 
 export type GuardStatus = 'SAFE' | 'WARN' | 'BLOCKED';
@@ -61,8 +55,8 @@ export interface GuardResult<T extends Transaction | VersionedTransaction> {
   guardAttached: boolean;
   /** Kufijtë që garanton roja on-chain (kur është ngjitur). */
   guarantees?: { assert: AssertPostState; maxSolOut: bigint; payloadBytes: number; addedBytes: number };
-  /** Tarifa e shërbimit që u shtua (kur u ngjit roja). */
-  serviceFee?: { recipient: PublicKey; lamports: bigint };
+  /** Tarifa e mbrojtjes që merr roja on-chain nëse transaksioni kalon (nga konfigurimi i programit). */
+  protectionFee?: bigint;
   /** Rritja e CU-së e aplikuar (nëse kishte SetComputeUnitLimit). */
   computeUnitLimit?: { before: number; after: number };
   txSize: { before: number; after: number };
@@ -188,9 +182,13 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
   const expectedFee = 5_000n * BigInt(message.header.numRequiredSignatures) + priorityFee(limitBefore);
 
   // ── Gjendja para ekzekutimit ──────────────────────────────────────────────
+  // Konfigurimi i rojes (treasury + tarifa) lexohet në të njëjtën thirrje RPC.
+  const configKey = guardProgramId ? guardConfigAddress(guardProgramId) : null;
   pause();
-  const preList = await getAccounts(connection, keys);
+  const fetched = await getAccounts(connection, configKey ? [...keys, configKey] : keys);
   resume();
+  const preList = fetched.slice(0, keys.length);
+  const guardConfig: GuardConfig | null = configKey ? parseGuardConfig(guardProgramId!, fetched[keys.length] ?? null) : null;
   const pre = new Map<string, AccountState | null>();
   keys.forEach((k, i) => pre.set(k.toBase58(), preList[i] ?? null));
   const userKey = user.toBase58();
@@ -354,6 +352,10 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
     warn('GUARD_PROGRAM_NOT_CONFIGURED', 'ID-ja e programit blink-state-guard nuk është konfiguruar për këtë rrjet; u verifikua vetëm me PAINS + simulim.');
     return finish(tx, false);
   }
+  if (!guardConfig) {
+    warn('GUARD_CONFIG_MISSING', 'Konfigurimi on-chain i rojes mungon (InitConfig s\'është ekzekutuar në këtë rrjet); u verifikua vetëm me PAINS + simulim.');
+    return finish(tx, false);
+  }
   if (partiallySigned) {
     warn('PARTIALLY_SIGNED', 'Transaksion i para-nënshkruar nga dApp (roja on-chain nuk mund të shtohet pas nënshkrimit). U verifikua me PAINS + simulim.');
     return finish(tx, false);
@@ -376,42 +378,24 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
   }
   // Asnjëherë dy roje: një roje ekzistuese (p.sh. nga dApp-i, me kufij që s'i kemi llogaritur ne)
   // zëvendësohet me rojën me kufijtë e simulimit tonë.
-  const withoutGuards = instructions.filter((ix) => !isGuardIx(ix));
-  const legacyMessage = isLegacy || (tx as VersionedTransaction).version === 'legacy';
-  const fee =
-    opts.serviceFee && opts.serviceFee.lamports > 0n && !opts.serviceFee.recipient.equals(user) &&
-    (!opts.serviceFee.onlySwaps || isSwap(bounds.diffs, preLamports, postLamports))
-      ? { recipient: opts.serviceFee.recipient, lamports: opts.serviceFee.lamports }
-      : undefined;
-  const build = (withFee: boolean) => {
-    const assert = withFee && fee
-      ? { ...bounds.assert, minPostLamports: bounds.assert.minPostLamports > fee.lamports ? bounds.assert.minPostLamports - fee.lamports : 0n }
-      : bounds.assert;
-    const ixs = [...withoutGuards];
-    if (withFee && fee) ixs.push(SystemProgram.transfer({ fromPubkey: user, toPubkey: fee.recipient, lamports: fee.lamports }));
-    ixs.push(createGuardInstruction(guardProgramId, user, assert));
-    const m = new TransactionMessage({ payerKey: decompiled.payerKey, recentBlockhash: decompiled.recentBlockhash, instructions: ixs });
-    // Një VersionedTransaction me mesazh legacy (p.sh. nga Wallet Standard) mbetet legacy.
-    const msg = legacyMessage ? m.compileToLegacyMessage() : m.compileToV0Message(alts);
-    return { msg, assert, size: serializedSize(msg) };
-  };
+  const withGuard = instructions.filter((ix) => !isGuardIx(ix));
+  withGuard.push(createGuardInstruction(guardProgramId, user, guardConfig.treasury, bounds.assert));
+  const newMsg = new TransactionMessage({ payerKey: decompiled.payerKey, recentBlockhash: decompiled.recentBlockhash, instructions: withGuard });
 
-  let built: ReturnType<typeof build>;
+  let guardedMsg: VersionedMessage;
   try {
-    built = build(!!fee);
-    // Mbrojtja ka përparësi: nëse tarifa s'futet në 1232 B, roja ngjitet pa tarifë.
-    if (fee && built.size > PACKET_DATA_SIZE) built = build(false);
+    // Një VersionedTransaction me mesazh legacy (p.sh. nga Wallet Standard) mbetet legacy.
+    const legacyMessage = isLegacy || (tx as VersionedTransaction).version === 'legacy';
+    guardedMsg = legacyMessage ? newMsg.compileToLegacyMessage() : newMsg.compileToV0Message(alts);
   } catch (e) {
     warn('GUARD_COMPILE_FAILED', `Roja nuk u ngjit dot: ${(e as Error).message}`);
     return finish(tx, false);
   }
-  const guardedMsg = built.msg;
-  const sizeAfter = built.size;
+  const sizeAfter = serializedSize(guardedMsg);
   if (sizeAfter > PACKET_DATA_SIZE) {
     warn('TX_SIZE_LIMIT', `Transaksioni është në limit ${PACKET_DATA_SIZE} B (do bëhej ${sizeAfter} B me rojën). U verifikua me PAINS + simulim, por Roja On-Chain s'mund të ngjitet.`);
     return finish(tx, false);
   }
-  const feeCharged = fee && built.assert !== bounds.assert ? fee : undefined;
 
   let guardedTx: T;
   if (isLegacy) {
@@ -426,28 +410,14 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
   }
   return finish(guardedTx, true, {
     computeUnitLimit: cuInfo,
-    serviceFee: feeCharged,
+    protectionFee: guardConfig.feeLamports,
     txSize: { before: sizeBefore, after: sizeAfter },
     guarantees: {
-      assert: built.assert,
-      maxSolOut: preLamports > built.assert.minPostLamports ? preLamports - built.assert.minPostLamports : 0n,
-      payloadBytes: encodeAssertPostState(built.assert).length,
+      assert: bounds.assert,
+      // Roja kontrollon bilancin para tarifës, pastaj e merr: humbja maksimale e përfshin.
+      maxSolOut: (preLamports > bounds.assert.minPostLamports ? preLamports - bounds.assert.minPostLamports : 0n) + guardConfig.feeLamports,
+      payloadBytes: encodeAssertPostState(bounds.assert).length,
       addedBytes: sizeAfter - sizeBefore,
     },
   });
-}
-
-/** Lëvizje SOL nën këtë prag (tarifa, rent i ATA-ve) nuk llogaritet si "jep/merr SOL". */
-export const SWAP_SOL_THRESHOLD = 10_000_000n; // 0.01 SOL
-
-/** Swap = përdoruesi jep një aset dhe merr një aset tjetër (SOL numërohet si aset). */
-export function isSwap(diffs: TokenDiff[], preLamports: bigint, postLamports: bigint): boolean {
-  const net = new Map<string, bigint>();
-  for (const d of diffs) net.set(d.mint, (net.get(d.mint) ?? 0n) + d.delta);
-  const solDelta = postLamports - preLamports;
-  const gives = [...net].filter(([, v]) => v < 0n).map(([m]) => m);
-  const gets = [...net].filter(([, v]) => v > 0n).map(([m]) => m);
-  if (solDelta < -SWAP_SOL_THRESHOLD) gives.push('SOL');
-  if (solDelta > SWAP_SOL_THRESHOLD) gets.push('SOL');
-  return gives.some((g) => gets.some((r) => r !== g));
 }

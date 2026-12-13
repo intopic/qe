@@ -33,8 +33,8 @@ cpSync('demo/config.json', 'dist/demo/config.json');
 const builds = [
   { entryPoints: ['demo/main.ts'], outfile: 'dist/demo/main.js' },
 ];
-// Skripti i inicializimit për Node (pas deploy-it).
-for (const name of ['init-demo', 'devnet-e2e']) {
+// Skriptet për Node: inicializimi i demos, testi on-chain dhe administrimi i konfigurimit të rojes.
+for (const name of ['init-demo', 'devnet-e2e', 'guard-config']) {
   await esbuild.build({ entryPoints: [`scripts/${name}.ts`], outfile: `dist/scripts/${name}.cjs`, bundle: true, platform: 'node', format: 'cjs', logLevel: 'warning' });
 }
 

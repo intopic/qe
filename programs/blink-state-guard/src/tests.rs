@@ -6,6 +6,9 @@ const PROGRAM: [u8; 32] = [7u8; 32];
 const USER: [u8; 32] = [1u8; 32];
 const ATTACKER: [u8; 32] = [9u8; 32];
 const OTHER_PROGRAM: [u8; 32] = [5u8; 32];
+const TREASURY: [u8; 32] = [0x77; 32];
+const ADMIN: [u8; 32] = [0x44; 32];
+const FEE: u64 = 70_000;
 
 #[derive(Clone)]
 struct Mock {
@@ -67,6 +70,22 @@ fn token_acct(program: [u8; 32], owner: [u8; 32], amount: u64) -> Mock {
     Mock { key: [0xAA; 32], owner: program, signer: false, lamports: 2_039_280, data: d }
 }
 
+fn config_acct(fee: u64) -> Mock {
+    let mut d = vec![0u8; CONFIG_LEN];
+    write_config(&mut d, &Config { bump: 254, admin: ADMIN, treasury: TREASURY, fee_lamports: fee });
+    Mock { key: [0xC0; 32], owner: PROGRAM, signer: false, lamports: 1_405_920, data: d }
+}
+fn treasury() -> Mock { Mock { key: TREASURY, owner: SYSTEM_PROGRAM_ID, signer: false, lamports: 1_000_000, data: Vec::new() } }
+fn system() -> Mock { Mock { key: SYSTEM_PROGRAM_ID, owner: [0; 32], signer: false, lamports: 1, data: Vec::new() } }
+
+/// [user, sysvar, tokens...] → [user, sysvar, config, treasury, system, tokens...].
+fn full(accts: &[Mock]) -> Vec<Mock> {
+    let mut v = accts[..2.min(accts.len())].to_vec();
+    v.extend([config_acct(FEE), treasury(), system()]);
+    v.extend_from_slice(accts.get(2..).unwrap_or(&[]));
+    v
+}
+
 /// Transaksion tipik: [ComputeBudget, Swap, Guard] me rojën të fundit.
 fn std_sysvar() -> Mock {
     sysvar_acct(sysvar_data(&[(OTHER_PROGRAM, 0), (OTHER_PROGRAM, 5), (PROGRAM, 4)], 2))
@@ -77,7 +96,7 @@ const ALL_GF: u8 = GF_CHECK_LAST_IX | GF_CHECK_USER_SYS_OWNER;
 
 fn tc(idx: u8, min: u64) -> TokenCheck { TokenCheck { account_idx: idx, min_post_amount: min, token_flags: ALL_TF } }
 
-fn run(accts: &[Mock], data: &[u8]) -> Result<(), E> { verify(&PROGRAM, accts, data, 1) }
+fn run(accts: &[Mock], data: &[u8]) -> Result<(), E> { verify(&PROGRAM, &full(accts), data, 1).map(|_| ()) }
 
 #[test]
 fn program_id_constants_match_base58() {
@@ -136,9 +155,9 @@ fn lighthouse_after_guard_allowed_others_not() {
 #[test]
 fn cpi_invocation_reverts() {
     let sys = sysvar_acct(sysvar_data(&[(OTHER_PROGRAM, 0), (ATTACKER, 3)], 1));
-    assert_eq!(verify(&PROGRAM, &[user(10), sys.clone()], &encode(ALL_GF, 0, &[]), 2), Err(E::CpiInvocationForbidden));
+    assert_eq!(verify(&PROGRAM, &full(&[user(10), sys.clone()]), &encode(ALL_GF, 0, &[]), 2), Err(E::CpiInvocationForbidden));
     // Edhe nëse stack height do raportohej 1, program id-ja në sysvar e kap.
-    assert_eq!(verify(&PROGRAM, &[user(10), sys], &encode(ALL_GF, 0, &[]), 1), Err(E::CpiInvocationForbidden));
+    assert_eq!(verify(&PROGRAM, &full(&[user(10), sys]), &encode(ALL_GF, 0, &[]), 1), Err(E::CpiInvocationForbidden));
 }
 
 // Kriteri 5: sysvar fals.
@@ -269,7 +288,9 @@ fn fuzz_no_panics() {
         let mut t = token_acct(if rnd() % 2 == 0 { SPL_TOKEN_ID } else { TOKEN_2022_ID }, USER, rnd());
         let tl = 100 + (rnd() % 120) as usize;
         t.data.resize(tl, rnd() as u8);
-        let accts = [user(rnd()), sysvar_acct(sys), t.clone(), t];
+        let mut cfg = config_acct(rnd() % 20_000_000);
+        cfg.data.truncate((rnd() % 80) as usize);
+        let accts = [user(rnd()), sysvar_acct(sys), cfg, treasury(), system(), t.clone(), t];
         let _ = verify(&PROGRAM, &accts, &data, rnd() % 3);
     }
 }
@@ -283,4 +304,67 @@ fn golden_vector_matches_sdk() {
     ]);
     let hex: std::string::String = d.iter().map(|b| std::format!("{b:02x}")).collect();
     assert_eq!(hex, "010300ca9a3b000000000200f40100000000000007" .to_owned() + "01d05fe508000000000f");
+}
+
+// ── Tarifa on-chain ─────────────────────────────────────────────────────────
+
+#[test]
+fn verify_returns_configured_fee() {
+    let accts = full(&[user(10), std_sysvar()]);
+    assert_eq!(verify(&PROGRAM, &accts, &encode(ALL_GF, 0, &[]), 1), Ok(FEE));
+}
+
+#[test]
+fn fee_accounts_are_validated() {
+    let data = encode(ALL_GF, 0, &[]);
+    let base = || full(&[user(10), std_sysvar()]);
+    // Konfigurim i rremë: pronar tjetër, format i gabuar.
+    let mut a = base();
+    a[ACC_CONFIG].owner = ATTACKER;
+    assert_eq!(verify(&PROGRAM, &a, &data, 1), Err(E::InvalidConfigAccount));
+    let mut a = base();
+    a[ACC_CONFIG].data[0] = 0;
+    assert_eq!(verify(&PROGRAM, &a, &data, 1), Err(E::InvalidConfigAccount));
+    // Tarifa s'mund të devijohet te një llogari tjetër.
+    let mut a = base();
+    a[ACC_TREASURY].key = ATTACKER;
+    assert_eq!(verify(&PROGRAM, &a, &data, 1), Err(E::InvalidTreasuryAccount));
+    let mut a = base();
+    a[ACC_SYSTEM].key = ATTACKER;
+    assert_eq!(verify(&PROGRAM, &a, &data, 1), Err(E::InvalidSystemProgram));
+    // Pa llogaritë e tarifës: s'ka roje.
+    assert_eq!(verify(&PROGRAM, &[user(10), std_sysvar()], &data, 1), Err(E::NotEnoughAccounts));
+}
+
+#[test]
+fn config_roundtrip_and_fee_cap() {
+    let c = Config { bump: 7, admin: ADMIN, treasury: TREASURY, fee_lamports: 70_000 };
+    let mut d = [0u8; CONFIG_LEN];
+    write_config(&mut d, &c);
+    assert_eq!(parse_config(&d), Ok(c));
+    assert_eq!(parse_config(&d[..CONFIG_LEN - 1]), Err(E::InvalidConfigAccount));
+    let ix = |disc: u8, fee: u64| { let mut v = std::vec![disc]; v.extend_from_slice(&fee.to_le_bytes()); v };
+    assert_eq!(parse_fee_ix(&ix(IX_INIT_CONFIG, MAX_FEE_LAMPORTS), IX_INIT_CONFIG), Ok(MAX_FEE_LAMPORTS));
+    assert_eq!(parse_fee_ix(&ix(IX_INIT_CONFIG, MAX_FEE_LAMPORTS + 1), IX_INIT_CONFIG), Err(E::FeeTooHigh));
+    assert_eq!(parse_fee_ix(&ix(IX_UPDATE_CONFIG, 1), IX_INIT_CONFIG), Err(E::InvalidInstructionData));
+}
+
+#[test]
+fn upgrade_authority_is_read_from_program_data() {
+    let pd_key = [0x50; 32];
+    let mut p = std::vec![2, 0, 0, 0];
+    p.extend_from_slice(&pd_key);
+    let program = Mock { key: PROGRAM, owner: BPF_LOADER_UPGRADEABLE_ID, signer: false, lamports: 1, data: p };
+    let mut d = std::vec![3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    d.extend_from_slice(&ADMIN);
+    let pdata = Mock { key: pd_key, owner: BPF_LOADER_UPGRADEABLE_ID, signer: false, lamports: 1, data: d };
+    assert_eq!(upgrade_authority(&PROGRAM, &program, &pdata), Ok(&ADMIN[..]));
+    // ProgramData i një programi tjetër (ku sulmuesi është authority) refuzohet.
+    let mut other = pdata.clone();
+    other.key = [0x51; 32];
+    assert_eq!(upgrade_authority(&PROGRAM, &program, &other), Err(E::UnauthorizedAdmin));
+    // Program i pandryshueshëm (pa authority): askush s'mund ta krijojë konfigurimin.
+    let mut frozen = pdata.clone();
+    frozen.data[12] = 0;
+    assert_eq!(upgrade_authority(&PROGRAM, &program, &frozen), Err(E::UnauthorizedAdmin));
 }

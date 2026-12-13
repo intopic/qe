@@ -28,6 +28,12 @@ pub const LIGHTHOUSE_ID: [u8; 32] = [
     230, 25, 91, 168, 187, 58, 145, 253, 7, 239, 152, 96, 197, 233, 123, 184,
 ];
 
+/// BPFLoaderUpgradeab1e11111111111111111111111
+pub const BPF_LOADER_UPGRADEABLE_ID: [u8; 32] = [
+    0x02, 0xa8, 0xf6, 0x91, 0x4e, 0x88, 0xa1, 0xb0, 0xe2, 0x10, 0x15, 0x3e, 0xf7, 0x63, 0xae, 0x2b,
+    0x00, 0xc2, 0xb9, 0x3d, 0x16, 0xc1, 0x24, 0xd2, 0xc0, 0x53, 0x7a, 0x10, 0x04, 0x80, 0x00, 0x00,
+];
+
 /// Stack height kur programi thirret direkt nga transaksioni (jo nga CPI).
 pub const TRANSACTION_LEVEL_STACK_HEIGHT: u64 = 1;
 
@@ -112,34 +118,47 @@ fn ix_program_id(sysvar_data: &[u8], i: usize) -> Result<&[u8; 32], GuardError> 
         .ok_or(GuardError::InvalidSysvarAccount)
 }
 
-/// Verifikimi i plotë i `AssertPostState`.
+/// Verifikimi i plotë i `AssertPostState`. Kthen tarifën (lamports) që entrypoint-i transferon
+/// nga user te treasury pasi të gjitha kontrollet kanë kaluar. Renditja e llogarive: shih `layout`.
 ///
-/// * `accounts[0]` user (signer), `accounts[1]` sysvar instructions, `accounts[2..]` token accounts.
 /// * `stack_height` vjen nga syscall-i `sol_get_stack_height` (1 = top-level).
 pub fn verify<A: Account>(
     program_id: &[u8; 32],
     accounts: &[A],
     data: &[u8],
     stack_height: u64,
-) -> Result<(), GuardError> {
+) -> Result<u64, GuardError> {
     let header = parse_header(data)?;
-    if accounts.len() < 2 {
+    // Mbrojtja kundër CPI vjen e para: vetëm stack height garanton që nuk jemi brenda CPI
+    // (sysvar-i tregon vetëm instruksionin top-level, jo thirrjet e brendshme).
+    if stack_height != TRANSACTION_LEVEL_STACK_HEIGHT {
+        return Err(GuardError::CpiInvocationForbidden);
+    }
+    if accounts.len() < TOKEN_ACCOUNTS_BASE {
         return Err(GuardError::NotEnoughAccounts);
     }
-    let user = &accounts[0];
-    let sysvar = &accounts[1];
+    let user = &accounts[ACC_USER];
+    let sysvar = &accounts[ACC_SYSVAR];
 
     // 1. Nënshkruesi.
     if !user.is_signer() {
         return Err(GuardError::MissingUserSignature);
     }
 
-    // 2. Mbrojtja kundër CPI dhe pozicionimit të rremë.
-    //    Stack height kontrollohet GJITHMONË: vetëm ky kontroll garanton që nuk jemi brenda CPI
-    //    (sysvar-i tregon vetëm instruksionin top-level, jo thirrjet e brendshme).
-    if stack_height != TRANSACTION_LEVEL_STACK_HEIGHT {
-        return Err(GuardError::CpiInvocationForbidden);
+    // 1b. Konfigurimi i tarifës: vetëm llogaria e këtij programi, treasury-ja e saj dhe System Program.
+    let config = &accounts[ACC_CONFIG];
+    if &config.owner() != program_id {
+        return Err(GuardError::InvalidConfigAccount);
     }
+    let cfg = parse_config(config.data())?;
+    if accounts[ACC_TREASURY].key() != &cfg.treasury {
+        return Err(GuardError::InvalidTreasuryAccount);
+    }
+    if accounts[ACC_SYSTEM].key() != &SYSTEM_PROGRAM_ID {
+        return Err(GuardError::InvalidSystemProgram);
+    }
+
+    // 2. Pozicioni i rojes në transaksion (sysvar i vërtetë, e fundit, program id i saj).
     if sysvar.key() != &SYSVAR_INSTRUCTIONS_ID {
         return Err(GuardError::InvalidSysvarAccount);
     }
@@ -158,11 +177,36 @@ pub fn verify<A: Account>(
     for i in 0..header.num_token_checks {
         let c = token_check(data, i)?;
         let acct = accounts
-            .get(2 + c.account_idx as usize)
+            .get(TOKEN_ACCOUNTS_BASE + c.account_idx as usize)
             .ok_or(GuardError::InvalidAccountIndex)?;
         check_token_account(acct, user_key, &c)?;
     }
-    Ok(())
+    Ok(cfg.fee_lamports)
+}
+
+/// Upgrade authority e programit, e lexuar nga llogaria e programit dhe ProgramData e saj
+/// (BPF Loader Upgradeable). Vetëm ky çelës mund të krijojë konfigurimin.
+pub fn upgrade_authority<'a, A: Account>(
+    program_id: &[u8; 32],
+    program: &A,
+    program_data: &'a A,
+) -> Result<&'a [u8], GuardError> {
+    let p = program.data();
+    // UpgradeableLoaderState::Program { programdata_address } = u32 tag 2 + 32 B.
+    if program.key() != program_id
+        || program.owner() != BPF_LOADER_UPGRADEABLE_ID
+        || p.len() < 36
+        || u32_at(p, 0) != 2
+        || &p[4..36] != program_data.key()
+    {
+        return Err(GuardError::UnauthorizedAdmin);
+    }
+    // ProgramData { slot u64, upgrade_authority: Option<Pubkey> } = u32 tag 3 + 8 + 1 + 32.
+    let d = program_data.data();
+    if program_data.owner() != BPF_LOADER_UPGRADEABLE_ID || d.len() < 45 || u32_at(d, 0) != 3 || d[12] != 1 {
+        return Err(GuardError::UnauthorizedAdmin);
+    }
+    Ok(&d[13..45])
 }
 
 #[inline(always)]

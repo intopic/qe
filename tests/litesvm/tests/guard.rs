@@ -36,9 +36,32 @@ struct Env {
     svm: LiteSVM,
     user: Keypair,
     attacker: Address,
+    treasury: Address,
+}
+
+/// Tarifa e mbrojtjes në konfigurimin e testeve (~1 cent).
+const FEE: u64 = 70_000;
+
+fn config_pda() -> Address {
+    Address::find_program_address(&[CONFIG_SEED], &GUARD_ID).0
+}
+
+/// Konfigurimi i inicializuar (si pas InitConfig), me treasury rent-exempt.
+fn put_config(svm: &mut LiteSVM, admin: Address, treasury: Address, fee_lamports: u64) {
+    let (key, bump) = Address::find_program_address(&[CONFIG_SEED], &GUARD_ID);
+    let mut d = vec![0u8; CONFIG_LEN];
+    write_config(&mut d, &Config { bump, admin: admin.to_bytes(), treasury: treasury.to_bytes(), fee_lamports });
+    let lamports = svm.minimum_balance_for_rent_exemption(CONFIG_LEN);
+    svm.set_account(key, Account { lamports, data: d, owner: GUARD_ID, executable: false, rent_epoch: 0 }).unwrap();
 }
 
 fn setup() -> Option<Env> {
+    let mut env = setup_without_config()?;
+    put_config(&mut env.svm, Address::new_unique(), env.treasury, FEE);
+    Some(env)
+}
+
+fn setup_without_config() -> Option<Env> {
     let dir = deploy_dir();
     let guard = dir.join("blink_state_guard.so");
     let attacker = dir.join("sol12_demo.so");
@@ -55,11 +78,19 @@ fn setup() -> Option<Env> {
     svm.airdrop(&user.pubkey(), 10 * SOL).unwrap();
     let attacker = Address::new_unique();
     svm.airdrop(&attacker, SOL).unwrap();
-    Some(Env { svm, user, attacker })
+    let treasury = Address::new_unique();
+    svm.airdrop(&treasury, SOL / 100).unwrap();
+    Some(Env { svm, user, attacker, treasury })
 }
 
-fn guard_ix(user: &Address, sysvar: &Address, data: Vec<u8>, tokens: &[Address]) -> Instruction {
-    let mut accounts = vec![AccountMeta::new_readonly(*user, true), AccountMeta::new_readonly(*sysvar, false)];
+fn guard_ix(env: &Env, sysvar: &Address, data: Vec<u8>, tokens: &[Address]) -> Instruction {
+    let mut accounts = vec![
+        AccountMeta::new(env.user.pubkey(), true),
+        AccountMeta::new_readonly(*sysvar, false),
+        AccountMeta::new_readonly(config_pda(), false),
+        AccountMeta::new(env.treasury, false),
+        AccountMeta::new_readonly(SYSTEM, false),
+    ];
     accounts.extend(tokens.iter().map(|t| AccountMeta::new_readonly(*t, false)));
     Instruction { program_id: GUARD_ID, accounts, data }
 }
@@ -169,7 +200,7 @@ fn t1_bait_and_switch_sol() {
     let pre = env.svm.get_balance(&user).unwrap();
     let post_sim = pre - SOL / 100 - 5_000;
     let floor = post_sim - FEE_BUFFER;
-    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, floor, &[]), &[]);
+    let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, floor, &[]), &[]);
     let tx = Transaction::new(&[&env.user], Message::new(&[bait.clone(), guard.clone()], Some(&user)), env.svm.latest_blockhash());
     let sim = env.svm.simulate_transaction(tx).expect("simulimi duhet të kalojë");
     assert!(sim.meta.compute_units_consumed > 0);
@@ -178,7 +209,10 @@ fn t1_bait_and_switch_sol() {
     env.svm
         .set_account(switch, Account { lamports: SOL, data: vec![1], owner: ATTACKER_ID, executable: false, rent_epoch: 0 })
         .unwrap();
+    let t0 = env.svm.get_balance(&env.treasury).unwrap();
     expect_guard_err(send(&mut env, &[bait, guard]), 1, GuardError::SolBalanceBelowFloor);
+    // Transaksioni u anulua: as tarifa e mbrojtjes nuk merret.
+    assert_eq!(env.svm.get_balance(&env.treasury).unwrap(), t0);
     // Përdoruesi humb vetëm tarifën bazë, asnjë lamport te sulmuesi.
     assert_eq!(env.svm.get_balance(&env.attacker).unwrap(), SOL);
     assert!(env.svm.get_balance(&user).unwrap() >= pre - 5_000);
@@ -195,7 +229,7 @@ fn t2_bait_and_switch_tokens() {
         let dst = put_token_account(&mut env.svm, program, mint, env.attacker, 0);
         // Përdoruesi pranoi -10 njësi; ekzekutimi merr 900_000.
         let floor = 1_000_000 - 10;
-        let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, 0, &[TokenCheck { account_idx: 0, min_post_amount: floor, token_flags: TF }]), &[src]);
+        let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, 0, &[TokenCheck { account_idx: 0, min_post_amount: floor, token_flags: TF }]), &[src]);
         let steal = token_transfer_ix(program, src, dst, user, 900_000);
         expect_guard_err(send(&mut env, &[steal, guard.clone()]), 1, GuardError::TokenBalanceBelowFloor);
         // Transferta e pranuar kalon.
@@ -208,8 +242,7 @@ fn t2_bait_and_switch_tokens() {
 #[test]
 fn t3_guard_not_last() {
     let Some(mut env) = setup() else { return };
-    let user = env.user.pubkey();
-    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
+    let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
     let drain = drain_ix(&env, SOL);
     expect_guard_err(send(&mut env, &[guard, drain]), 0, GuardError::GuardNotLastInstruction);
 }
@@ -237,7 +270,6 @@ fn t4_cpi_forbidden() {
 #[test]
 fn t5_fake_sysvar() {
     let Some(mut env) = setup() else { return };
-    let user = env.user.pubkey();
     let fake = Address::new_unique();
     // Të dhëna që imitojnë një sysvar "të mirë" ku roja duket e fundit.
     let mut d = vec![1, 0, 4, 0, 0, 0];
@@ -245,7 +277,7 @@ fn t5_fake_sysvar() {
     d.extend_from_slice(&[0, 0, 0, 0]);
     env.svm.set_account(fake, Account { lamports: SOL, data: d, owner: ATTACKER_ID, executable: false, rent_epoch: 0 }).unwrap();
     let drain = drain_ix(&env, SOL);
-    let guard = guard_ix(&user, &fake, encode(GF, 0, &[]), &[]);
+    let guard = guard_ix(&env, &fake, encode(GF, 0, &[]), &[]);
     expect_guard_err(send(&mut env, &[drain, guard]), 1, GuardError::InvalidSysvarAccount);
 }
 
@@ -255,7 +287,7 @@ fn assign_attack_reverts() {
     let Some(mut env) = setup() else { return };
     let user = env.user.pubkey();
     let assign = solana_system_interface::instruction::assign(&user, &ATTACKER_ID);
-    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
+    let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
     expect_guard_err(send(&mut env, &[assign, guard]), 1, GuardError::UserOwnerTampered);
 }
 
@@ -273,9 +305,12 @@ fn cu_budget_one_sol_two_tokens() {
         TokenCheck { account_idx: 1, min_post_amount: 700, token_flags: TF },
     ]);
     assert_eq!(data.len(), 31);
-    let cu = send(&mut env, &[guard_ix(&user, &SYSVAR_IX, data, &[a, b])]).unwrap();
-    println!("CU REPORT: blink-state-guard (1 SOL + 2 token checks) = {cu} CU");
+    let t0 = env.svm.get_balance(&env.treasury).unwrap();
+    let guard = guard_ix(&env, &SYSVAR_IX, data, &[a, b]);
+    let cu = send(&mut env, &[guard]).unwrap();
+    println!("CU REPORT: blink-state-guard (1 SOL + 2 token checks + tarifa) = {cu} CU");
     assert!(cu <= 5_000, "roja konsumoi {cu} CU");
+    assert_eq!(env.svm.get_balance(&env.treasury).unwrap(), t0 + FEE, "tarifa duhet të arrijë te treasury");
 }
 
 // ─── Programi demo i Devnet: swap i ndershëm dhe bait-and-switch me kohë ───────────────────
@@ -349,7 +384,7 @@ fn demo_swap_with_new_ata_passes_guard() {
     let pre = env.svm.get_balance(&user).unwrap();
     let ata_rent = env.svm.minimum_balance_for_rent_exemption(165);
     let floor = pre - lamports - ata_rent - 5_000 - FEE_BUFFER;
-    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, floor, &[TokenCheck { account_idx: 0, min_post_amount: min_out, token_flags: TF }]), &[user_ata]);
+    let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, floor, &[TokenCheck { account_idx: 0, min_post_amount: min_out, token_flags: TF }]), &[user_ata]);
     send(&mut env, &[create_ata, swap, guard]).expect("swap-i i ndershëm duhet të kalojë");
     let data = env.svm.get_account(&user_ata).unwrap().data;
     assert_eq!(u64::from_le_bytes(data[64..72].try_into().unwrap()), expected_out);
@@ -396,7 +431,7 @@ fn demo_timed_bait_and_switch_reverts() {
 
     // Sulmuesi armon switch-in (tx i parë), pastaj ekzekutohet tx-i i rojës.
     send(&mut env, &[arm(30)]).unwrap();
-    let guard = guard_ix(&user, &SYSVAR_IX, encode(GF, post_sim - FEE_BUFFER, &[]), &[]);
+    let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, post_sim - FEE_BUFFER, &[]), &[]);
     let before = env.svm.get_balance(&env.attacker).unwrap();
     expect_guard_err(send(&mut env, &[bait.clone(), guard]), 1, GuardError::SolBalanceBelowFloor);
     assert_eq!(env.svm.get_balance(&env.attacker).unwrap(), before);
@@ -404,4 +439,95 @@ fn demo_timed_bait_and_switch_reverts() {
     // Pa rojë, i njëjti tx do ia merrte 1 SOL (kjo tregohet në demo me "Mbrojtja: OFF").
     send(&mut env, &[bait]).unwrap();
     assert_eq!(env.svm.get_balance(&env.attacker).unwrap(), before + SOL);
+}
+
+const LOADER_V3: Address = Address::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
+
+fn config_ix(disc: u8, fee: u64, accounts: Vec<AccountMeta>) -> Instruction {
+    let mut data = vec![disc];
+    data.extend_from_slice(&fee.to_le_bytes());
+    Instruction { program_id: GUARD_ID, accounts, data }
+}
+
+fn send_as(env: &mut Env, payer: &Keypair, signers: &[&Keypair], ixs: &[Instruction]) -> Result<u64, TransactionError> {
+    let tx = Transaction::new(signers, Message::new(ixs, Some(&payer.pubkey())), env.svm.latest_blockhash());
+    let r = env.svm.send_transaction(tx);
+    env.svm.expire_blockhash();
+    r.map(|m| m.compute_units_consumed).map_err(|f| {
+        eprintln!("{}", f.meta.logs.join("\n"));
+        f.err
+    })
+}
+
+/// Vetëm upgrade authority krijon konfigurimin; vetëm admini e ndryshon; tarifa ka kufi.
+#[test]
+fn config_init_and_update_are_admin_only() {
+    let Some(mut env) = setup_without_config() else { return };
+    let admin = Keypair::new();
+    let intruder = Keypair::new();
+    env.svm.airdrop(&admin.pubkey(), SOL).unwrap();
+    env.svm.airdrop(&intruder.pubkey(), SOL).unwrap();
+    // litesvm e ngarkon programin pa authority: e vendosim admin-in si upgrade authority.
+    let programdata = Address::find_program_address(&[GUARD_ID.as_ref()], &LOADER_V3).0;
+    let mut pd = env.svm.get_account(&programdata).unwrap();
+    pd.data[12] = 1;
+    pd.data[13..45].copy_from_slice(admin.pubkey().as_ref());
+    env.svm.set_account(programdata, pd).unwrap();
+
+    let treasury = env.treasury;
+    let init = |who: &Keypair, fee: u64| config_ix(IX_INIT_CONFIG, fee, vec![
+        AccountMeta::new(who.pubkey(), true),
+        AccountMeta::new(config_pda(), false),
+        AccountMeta::new_readonly(treasury, false),
+        AccountMeta::new_readonly(GUARD_ID, false),
+        AccountMeta::new_readonly(programdata, false),
+        AccountMeta::new_readonly(SYSTEM, false),
+    ]);
+    let ix = init(&intruder, FEE);
+    expect_guard_err(send_as(&mut env, &intruder, &[&intruder], &[ix]), 0, GuardError::UnauthorizedAdmin);
+    let ix = init(&admin, MAX_FEE_LAMPORTS + 1);
+    expect_guard_err(send_as(&mut env, &admin, &[&admin], &[ix]), 0, GuardError::FeeTooHigh);
+    let ix = init(&admin, FEE);
+    send_as(&mut env, &admin, &[&admin], &[ix]).expect("admini krijon konfigurimin");
+    let cfg = parse_config(env.svm.get_account(&config_pda()).unwrap().data()).unwrap();
+    assert_eq!((cfg.admin, cfg.treasury, cfg.fee_lamports), (admin.pubkey().to_bytes(), env.treasury.to_bytes(), FEE));
+    // S'mund të krijohet dy herë.
+    let ix = init(&admin, 1);
+    assert!(send_as(&mut env, &admin, &[&admin], &[ix]).is_err());
+
+    // Roja tani punon dhe paguan tarifën.
+    let t0 = env.svm.get_balance(&env.treasury).unwrap();
+    let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
+    send(&mut env, &[guard]).unwrap();
+    assert_eq!(env.svm.get_balance(&env.treasury).unwrap(), t0 + FEE);
+
+    // UpdateConfig: vetëm admini; admini i ri duhet të nënshkruajë.
+    let new_treasury = Address::new_unique();
+    env.svm.airdrop(&new_treasury, SOL / 100).unwrap();
+    let update = |who: &Keypair, new_admin: &Keypair, fee: u64| config_ix(IX_UPDATE_CONFIG, fee, vec![
+        AccountMeta::new_readonly(who.pubkey(), true),
+        AccountMeta::new(config_pda(), false),
+        AccountMeta::new_readonly(new_treasury, false),
+        AccountMeta::new_readonly(new_admin.pubkey(), true),
+    ]);
+    let ix = update(&intruder, &intruder, 0);
+    expect_guard_err(send_as(&mut env, &intruder, &[&intruder], &[ix]), 0, GuardError::UnauthorizedAdmin);
+    let ix = update(&admin, &admin, 2 * FEE);
+    send_as(&mut env, &admin, &[&admin], &[ix]).expect("admini ndryshon tarifën dhe treasury-n");
+    let cfg = parse_config(env.svm.get_account(&config_pda()).unwrap().data()).unwrap();
+    assert_eq!((cfg.treasury, cfg.fee_lamports), (new_treasury.to_bytes(), 2 * FEE));
+    // Kalimi i adminit te një çelës tjetër kërkon nënshkrimin e tij.
+    let ix = update(&admin, &intruder, 2 * FEE);
+    send_as(&mut env, &admin, &[&admin, &intruder], &[ix]).unwrap();
+    let cfg = parse_config(env.svm.get_account(&config_pda()).unwrap().data()).unwrap();
+    assert_eq!(cfg.admin, intruder.pubkey().to_bytes());
+}
+
+/// Tarifa s'mund të devijohet te një llogari tjetër dhe treasury pa rent refuzohet.
+#[test]
+fn fee_cannot_be_redirected() {
+    let Some(mut env) = setup() else { return };
+    let mut guard = guard_ix(&env, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
+    guard.accounts[3] = AccountMeta::new(env.attacker, false);
+    expect_guard_err(send(&mut env, &[guard]), 0, GuardError::InvalidTreasuryAccount);
 }

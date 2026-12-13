@@ -91,8 +91,8 @@ export function showGuardCard(r: GuardResult<never>, info?: TokenInfo): Promise<
     if (status === 'SAFE' || r.guardAttached) {
       body.append(el('div', `Roja SOL-12 u ngjit (+${r.guarantees?.addedBytes ?? 0} B). Garanci on-chain:`), list(guaranteeLines(r, info)));
     }
-    if (r.serviceFee) {
-      body.append(el('div', `Tarifa SOL-12 për mbrojtjen: ${formatSol(r.serviceFee.lamports)} SOL (~$0.05), e përfshirë më sipër.`));
+    if (r.guardAttached && r.protectionFee) {
+      body.append(el('div', `Tarifa e mbrojtjes: ${formatSol(r.protectionFee)} SOL (merret on-chain vetëm nëse transaksioni kalon; e përfshirë më sipër).`));
     }
     if (findings.length) body.append(list(findings.map((f) => f.message)));
     if (status === 'WARN') {

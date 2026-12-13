@@ -7,9 +7,22 @@ import {
 } from '@solana/web3.js';
 import { GuardConnection } from '../src/guard.js';
 import { SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID } from '../src/constants.js';
+import { CONFIG_LEN, guardConfigAddress } from '../src/config.js';
 
 export const BLOCKHASH = '11111111111111111111111111111111';
 export const GUARD_ID = new PublicKey('GuardSo1121111111111111111111111111111111111');
+export const GUARD_CONFIG = guardConfigAddress(GUARD_ID);
+export const TREASURY = new PublicKey('Treasury11111111111111111111111111111111111');
+export const PROTECTION_FEE = 70_000n;
+
+export function guardConfigAcct(feeLamports: bigint, owner: PublicKey = GUARD_ID): Acct {
+  const data = new Uint8Array(CONFIG_LEN);
+  data[0] = 0xc0;
+  data.set(Keypair.generate().publicKey.toBytes(), 2);
+  data.set(TREASURY.toBytes(), 34);
+  new DataView(data.buffer).setBigUint64(66, feeLamports, true);
+  return { lamports: 1_405_920n, owner, data };
+}
 export const SOL = 1_000_000_000n;
 
 export interface Acct {
@@ -63,7 +76,10 @@ export class MockConnection implements GuardConnection {
     public state: Map<string, Acct>,
     public script: SimScript,
     public alts: AddressLookupTableAccount[] = [],
-  ) {}
+  ) {
+    // Konfigurimi on-chain i rojes, si pas InitConfig.
+    if (!state.has(GUARD_CONFIG.toBase58())) state.set(GUARD_CONFIG.toBase58(), guardConfigAcct(PROTECTION_FEE));
+  }
 
   async getMultipleAccountsInfo(keys: PublicKey[]): Promise<(AccountInfo<Buffer> | null)[]> {
     this.calls.getMultiple++;

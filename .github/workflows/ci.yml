@@ -101,6 +101,13 @@ jobs:
         run: |
           solana program deploy target/deploy/blink_state_guard.so --program-id "$RUNNER_TEMP/keys/guard.json"
           solana program deploy target/deploy/sol12_demo.so --program-id "$RUNNER_TEMP/keys/demo.json"
+      - name: Konfigurimi i tarifës së mbrojtjes (InitConfig / UpdateConfig)
+        working-directory: apps
+        env:
+          # Ndryshohen te Settings → Secrets and variables → Actions → Variables.
+          FEE_TREASURY: ${{ vars.FEE_TREASURY || '7fB5ANaMrUFD7hjBCuEqePdodR9e9yRwqpvpMsWZN2Uv' }}
+          PROTECTION_FEE_LAMPORTS: ${{ vars.PROTECTION_FEE_LAMPORTS || '70000' }}
+        run: node dist/scripts/guard-config.cjs https://api.devnet.solana.com "$GUARD_ID" "$RUNNER_TEMP/keys/deployer.json" "$FEE_TREASURY" "$PROTECTION_FEE_LAMPORTS"
       - name: Init demo (Test-USDC + config.json)
         working-directory: apps
         run: node dist/scripts/init-demo.cjs https://api.devnet.solana.com devnet "$GUARD_ID" "$DEMO_ID" "$RUNNER_TEMP/keys/deployer.json"

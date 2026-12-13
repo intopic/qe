@@ -1,18 +1,20 @@
 # SOL-12 Guard — MVP v1
 
-Siguresë deterministe për transaksionet në Solana: SDK-ja simulon transaksionin, zbaton 4 rregullat PAINS
-dhe ngjit në fund instruksionin `AssertPostState` të programit `blink-state-guard`. Nëse në ekzekutimin real
-del më shumë SOL/token se sa u pranua, ose ndryshon pronësia/delegimi, Solana e anulon transaksionin.
+Siguresë deterministe për transaksionet në Solana, për wallet-e, DEX-e dhe dApp-e. SDK-ja simulon transaksionin,
+zbaton 4 rregullat PAINS dhe ngjit në fund instruksionin `AssertPostState` të programit `blink-state-guard`. Nëse në
+ekzekutimin real del më shumë SOL/token se sa u pranua, ose ndryshon pronësia/delegimi, Solana e anulon transaksionin.
+Kur transaksioni kalon, roja merr on-chain një tarifë të vogël mbrojtjeje (e konfigurueshme, maksimumi 0.01 SOL).
 
 ## Struktura
 
 | Dosja | Përmbajtja |
 |---|---|
-| `programs/blink-state-guard` | Programi on-chain (Rust + pinocchio 0.12, pa Anchor, pa heap, stateless). Logjika në `src/verify.rs`, formati binar në `src/layout.rs`, kodet e gabimeve në `src/error.rs`. |
+| `programs/blink-state-guard` | Programi on-chain (Rust + pinocchio 0.12, pa Anchor, pa heap). Logjika në `src/verify.rs`, formati binar dhe konfigurimi në `src/layout.rs`, instruksionet (AssertPostState, InitConfig, UpdateConfig) në `src/entrypoint.rs`, kodet e gabimeve në `src/error.rs`. |
 | `programs/sol12-demo` | Program VETËM për teste/demo Devnet: swap i ndershëm SOL → Test-USDC, drainer bait-and-switch me kohë, drain, thirrje e rojes përmes CPI. |
 | `tests/litesvm` | Testet e pranimit 1–5, Assign, swap me ATA të re, bait-and-switch me kohë dhe buxheti CU, mbi binarët SBF me litesvm. |
 | `packages/guard-mvp` | SDK `@sol12/guard-mvp` (TypeScript, @solana/web3.js 1.98): `guardTransaction(...)`. |
-| `apps/demo` | Faqja demo me 3 provat live (pagesë, swap, drainer). |
+| `apps/demo` | Faqja demo me 3 provat live (pagesë, swap, drainer): shembull se si një partner e integron SDK-në. |
+| `apps/scripts` | `guard-config` (administrimi i tarifës), `init-demo`, `devnet-e2e` (3 provat on-chain me raport). |
 | `apps/e2e` | Test end-to-end në Chrome (Playwright) mbi `solana-test-validator`: faqja demo me SDK-në. |
 
 ## Build dhe teste
@@ -34,10 +36,11 @@ cd packages/guard-mvp && npm install && npm test && npm run build
 # 5. Faqja demo → apps/dist/demo
 cd apps && npm install && npm run build
 
-# 6. E2E në Chrome mbi validator lokal
+# 6. E2E në Chrome mbi validator lokal (roja si program upgradeable: upgrade authority krijon konfigurimin)
 solana-test-validator --reset \
-  --bpf-program $(solana-keygen pubkey target/deploy/blink_state_guard-keypair.json) target/deploy/blink_state_guard.so \
+  --upgradeable-program $(solana-keygen pubkey target/deploy/blink_state_guard-keypair.json) target/deploy/blink_state_guard.so $(solana address) \
   --bpf-program $(solana-keygen pubkey target/deploy/sol12_demo-keypair.json) target/deploy/sol12_demo.so
+node apps/dist/scripts/guard-config.cjs http://127.0.0.1:8899 <GUARD_ID> ~/.config/solana/id.json <TREASURY> 70000
 node apps/dist/scripts/init-demo.cjs http://127.0.0.1:8899 localnet <GUARD_ID> <DEMO_ID> ~/.config/solana/id.json
 node apps/e2e/demo.e2e.cjs http://127.0.0.1:8899 <GUARD_ID> <DEMO_ID>
 ```
@@ -46,7 +49,8 @@ node apps/e2e/demo.e2e.cjs http://127.0.0.1:8899 <GUARD_ID> <DEMO_ID>
 
 `.github/workflows/ci.yml`:
 - **Çdo push / PR:** build SBF, teste native, teste litesvm (me raport CU), SDK, faqja demo.
-- **Run workflow (workflow_dispatch):** deploy i të dy programeve në Devnet, `init-demo`, pastaj
+- **Run workflow (workflow_dispatch):** deploy i të dy programeve në Devnet, `guard-config` (tarifa dhe treasury nga
+  variablat e repo-s `FEE_TREASURY` dhe `PROTECTION_FEE_LAMPORTS`), `init-demo`, pastaj
   `apps/scripts/devnet-e2e.ts` ekzekuton 3 provat on-chain dhe shkruan tabelën te përmbledhja e run-it.
   Faqja demo e konfiguruar ruhet si artifact `sol12-demo-devnet`.
 
@@ -60,26 +64,48 @@ Nëse airdrop-i dështon, mbushni adresën e deployer-it te https://faucet.solan
 solana config set -u devnet
 solana program deploy target/deploy/blink_state_guard.so --program-id target/deploy/blink_state_guard-keypair.json
 solana program deploy target/deploy/sol12_demo.so --program-id target/deploy/sol12_demo-keypair.json
-cd apps && npm run build && node dist/scripts/init-demo.cjs https://api.devnet.solana.com devnet <GUARD_ID> <DEMO_ID> ~/.config/solana/id.json
+cd apps && npm run build
+node dist/scripts/guard-config.cjs https://api.devnet.solana.com <GUARD_ID> ~/.config/solana/id.json <TREASURY> 70000
+node dist/scripts/init-demo.cjs https://api.devnet.solana.com devnet <GUARD_ID> <DEMO_ID> ~/.config/solana/id.json
 # apps/dist/demo/ është faqe statike: mund të hostohet kudo (GitHub Pages, Vercel, etj.)
 ```
 
 
-## Përdorimi i SDK-së
+## Integrimi për partnerët (wallet, DEX, dApp)
 
 ```ts
 import { guardTransaction } from '@sol12/guard-mvp';
 
+// Para se t'ia tregoni transaksionin përdoruesit për nënshkrim:
 const result = await guardTransaction({
   transaction,            // Transaction (legacy) ose VersionedTransaction (v0, me ALT)
   userPubkey,
   connection,
-  slippageBps: 50,        // opsionale, default 50 bps
-  guardProgramId,         // ID-ja e blink-state-guard pas deploy-it
+  guardProgramId,         // ID-ja e blink-state-guard në rrjetin aktual
+  slippageBps: 50,        // opsionale, default 50 bps (swap-et Jupiter ndjekin slippage-in e vet nëse është më i gjerë)
 });
-// result = { status: 'SAFE' | 'WARN' | 'BLOCKED', guardedTx, painsFindings, balanceDiff, guardAttached,
-//            guarantees, computeUnitLimit, txSize, analysisMs }
+
+if (result.status === 'BLOCKED') { /* mos e kaloni te nënshkrimi; shfaqni result.painsFindings */ }
+// result.guardedTx: transaksioni me rojën (kur result.guardAttached), gati për nënshkrim.
+// result.protectionFee: tarifa (lamports) që roja merr on-chain vetëm nëse transaksioni kalon.
+// result.guarantees.maxSolOut: humbja maksimale e SOL, përfshirë tarifat e rrjetit dhe tarifën e mbrojtjes.
 ```
+
+`result` = `{ status: 'SAFE' | 'WARN' | 'BLOCKED', guardedTx, painsFindings, balanceDiff, guardAttached, protectionFee,
+guarantees, computeUnitLimit, txSize, analysisMs }`. Kur roja s'mund të ngjitet (transaksion i para-nënshkruar, limiti
+1232 B, konfigurimi mungon), `status` është `WARN` dhe `painsFindings` tregon arsyen.
+
+## Tarifa e mbrojtjes (on-chain)
+
+- **Llogaritë e `AssertPostState`:** `[0]` user (signer, writable), `[1]` Sysvar Instructions, `[2]` konfigurimi PDA
+  `["config"]`, `[3]` treasury (writable), `[4]` System Program, `[5..]` llogaritë token. SDK-ja i vendos vetë.
+- **Rendi:** roja verifikon gjithë gjendjen e pritur, pastaj transferon tarifën user → treasury. Nëse ndonjë kontroll
+  dështon, transaksioni anulohet dhe tarifa nuk merret.
+- **Kush e ndryshon:** `InitConfig` mund ta ekzekutojë vetëm upgrade authority e programit (lexohet nga ProgramData), që
+  bëhet admin. `UpdateConfig` (tarifa, treasury, admini i ri që duhet të nënshkruajë) vetëm nga admini. Tarifa ka kufi
+  on-chain `MAX_FEE_LAMPORTS` = 0.01 SOL, dhe treasury duhet të jetë rent-exempt.
+- **Administrimi:** `node apps/dist/scripts/guard-config.cjs <rpc> <GUARD_ID> <admin.json> <treasury> <feeLamports>`.
+- **Kosto:** ~1,800 CU për 1 SOL + 2 token checks bashkë me tarifën (litesvm); SDK-ja rrit `SetComputeUnitLimit` me 3,000.
 
 ## Gjendja e kritereve të pranimit
 
@@ -93,8 +119,8 @@ const result = await guardTransaction({
 | 6 | PAINS 1–4 në top-level + CPI → 🔴 | ✅ SDK (jsonParsed, raw dhe CompiledInnerInstruction) |
 | 7 | Swap me WSOL + ATA e re, 0.5% slippage → 🟢 | ✅ SDK (mock) + swap demo me ATA të re në litesvm dhe Chrome E2E. Jupiter/Raydium real: pret Devnet/Mainnet |
 | 8 | partialSign → 🟡 pa prekur nënshkrimin | ✅ SDK |
-| 9 | Rritja e CU (+2,000, shih pikën 12) dhe fallback 1232 B → 🟡 | ✅ SDK |
-| 10 | ≤ 5,000 CU · payload ≤ 64 B · SDK ≤ 15 ms | ✅ **515 CU** (1 SOL + 2 token checks, litesvm) · payload 31 B · SDK ~4 ms |
+| 9 | Rritja e CU (+3,000, shih pikën 12) dhe fallback 1232 B → 🟡 | ✅ SDK |
+| 10 | ≤ 5,000 CU · payload ≤ 64 B · SDK ≤ 15 ms | ✅ **~1,800 CU** (1 SOL + 2 token checks + tarifa, litesvm) · payload 31 B · SDK ~4 ms |
 
 ## Ndryshime ndaj specifikimit (dhe pse)
 
@@ -122,7 +148,9 @@ const result = await guardTransaction({
     të gjithë flamujt e pronësisë; u shtuan Burn/BurnChecked, Stake Withdraw / AuthorizeWithSeed / AuthorizeCheckedWithSeed;
     durable nonce bllokohet edhe kur `balanceDiff` tregon humbje reale; mbështetet formati `CompiledInnerInstruction`;
     roja ekzistuese zëvendësohet (asnjëherë dy roje); simulohen vetëm llogaritë writable (≤ 64); legacy tx ruan `lastValidBlockHeight`.
-12. **Roja konsumon vetëm 515 CU**, ndaj rritja e `SetComputeUnitLimit` u ul nga +8,000 (specifikimi) në **+2,000**: marzh i mjaftueshëm pa rritur priority fee-n pa nevojë.
+12. **Roja konsumon ~1,800 CU bashkë me tarifën**, ndaj rritja e `SetComputeUnitLimit` u ul nga +8,000 (specifikimi) në **+3,000**: marzh i mjaftueshëm edhe për 16 token checks pa rritur priority fee-n pa nevojë.
+13. **Roja nuk është më stateless:** ka një llogari konfigurimi (PDA `["config"]`) për tarifën e mbrojtjes, dhe merr
+    llogaritë shtesë config/treasury/System Program para llogarive token.
 
 ## Faza 3: shënime
 
@@ -133,6 +161,6 @@ const result = await guardTransaction({
 
 ## Ende jo i bërë
 
-- Deploy në Devnet dhe hostimi i faqes demo.
+- Hostimi i faqes demo.
 - Testim me portofola realë dhe me swap-e Jupiter/Raydium.
 - Faza 4: fuzzing me inpute SBF, auditim, deploy `--final` në Mainnet.

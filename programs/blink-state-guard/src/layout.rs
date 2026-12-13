@@ -1,4 +1,9 @@
-//! Formati binar i instruksionit `AssertPostState` (zero-copy, pa alokime).
+//! Formati binar i instruksioneve dhe i llogarisë së konfigurimit (zero-copy, pa alokime).
+//!
+//! ## `AssertPostState` (0x01)
+//!
+//! Llogaritë: `[0]` user (signer, writable), `[1]` Sysvar Instructions, `[2]` config PDA `["config"]`,
+//! `[3]` treasury (writable), `[4]` System Program, `[5..]` llogaritë token.
 //!
 //! ```text
 //! 0      u8   discriminator  = 0x01
@@ -6,16 +11,54 @@
 //! 2..10  u64  min_post_lamports (LE)
 //! 10     u8   num_token_checks (0..=16)
 //! 11..   N * 10 B token_checks[]:
-//!          +0 u8  account_idx   (indeks pas user + sysvar: accounts[2 + idx])
+//!          +0 u8  account_idx   (accounts[TOKEN_ACCOUNTS_BASE + idx])
 //!          +1 u64 min_post_amount (LE)
 //!          +9 u8  token_flags   bit0 require_user_owner, bit1 require_no_delegate,
 //!                               bit2 require_no_close_auth, bit3 allow_closed_if_zero
 //! ```
 //! Gjatësia duhet të jetë saktësisht `11 + 10 * N`; bajtët tepër refuzohen.
+//!
+//! ## `InitConfig` (0x02) dhe `UpdateConfig` (0x03)
+//!
+//! ```text
+//! 0     u8   discriminator
+//! 1..9  u64  fee_lamports (LE), maksimumi MAX_FEE_LAMPORTS
+//! ```
+//! InitConfig: `[0]` upgrade authority (signer, writable), `[1]` config PDA (writable), `[2]` treasury,
+//! `[3]` ky program, `[4]` ProgramData i tij, `[5]` System Program.
+//! UpdateConfig: `[0]` admini aktual (signer), `[1]` config PDA (writable), `[2]` treasury i ri,
+//! `[3]` admini i ri (signer; mund të jetë i njëjti).
+//!
+//! ## Llogaria e konfigurimit (`CONFIG_LEN` = 74 B)
+//!
+//! ```text
+//! 0       u8   CONFIG_DISCRIMINATOR
+//! 1       u8   bump
+//! 2..34   [32] admin
+//! 34..66  [32] treasury
+//! 66..74  u64  fee_lamports (LE)
+//! ```
 
 use crate::error::GuardError;
 
 pub const IX_ASSERT_POST_STATE: u8 = 0x01;
+pub const IX_INIT_CONFIG: u8 = 0x02;
+pub const IX_UPDATE_CONFIG: u8 = 0x03;
+pub const CONFIG_IX_LEN: usize = 9;
+
+// Pozicionet e llogarive të AssertPostState.
+pub const ACC_USER: usize = 0;
+pub const ACC_SYSVAR: usize = 1;
+pub const ACC_CONFIG: usize = 2;
+pub const ACC_TREASURY: usize = 3;
+pub const ACC_SYSTEM: usize = 4;
+pub const TOKEN_ACCOUNTS_BASE: usize = 5;
+
+pub const CONFIG_SEED: &[u8] = b"config";
+pub const CONFIG_DISCRIMINATOR: u8 = 0xC0;
+pub const CONFIG_LEN: usize = 74;
+/// Kufi i sipërm i tarifës (0.01 SOL): edhe një admin i komprometuar s'mund të marrë më shumë.
+pub const MAX_FEE_LAMPORTS: u64 = 10_000_000;
 pub const HEADER_LEN: usize = 11;
 pub const TOKEN_CHECK_LEN: usize = 10;
 pub const MAX_TOKEN_CHECKS: usize = 16;
@@ -79,6 +122,45 @@ pub fn token_check(data: &[u8], i: usize) -> Result<TokenCheck, GuardError> {
         return Err(GuardError::InvalidInstructionData);
     }
     Ok(TokenCheck { account_idx: data[o], min_post_amount: read_u64(data, o + 1), token_flags })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    pub bump: u8,
+    pub admin: [u8; 32],
+    pub treasury: [u8; 32],
+    pub fee_lamports: u64,
+}
+
+pub fn parse_config(d: &[u8]) -> Result<Config, GuardError> {
+    if d.len() != CONFIG_LEN || d[0] != CONFIG_DISCRIMINATOR {
+        return Err(GuardError::InvalidConfigAccount);
+    }
+    let mut admin = [0u8; 32];
+    let mut treasury = [0u8; 32];
+    admin.copy_from_slice(&d[2..34]);
+    treasury.copy_from_slice(&d[34..66]);
+    Ok(Config { bump: d[1], admin, treasury, fee_lamports: read_u64(d, 66) })
+}
+
+pub fn write_config(d: &mut [u8], c: &Config) {
+    d[0] = CONFIG_DISCRIMINATOR;
+    d[1] = c.bump;
+    d[2..34].copy_from_slice(&c.admin);
+    d[34..66].copy_from_slice(&c.treasury);
+    d[66..74].copy_from_slice(&c.fee_lamports.to_le_bytes());
+}
+
+/// Lexon `fee_lamports` nga InitConfig / UpdateConfig dhe zbaton kufirin.
+pub fn parse_fee_ix(data: &[u8], discriminator: u8) -> Result<u64, GuardError> {
+    if data.len() != CONFIG_IX_LEN || data[0] != discriminator {
+        return Err(GuardError::InvalidInstructionData);
+    }
+    let fee = read_u64(data, 1);
+    if fee > MAX_FEE_LAMPORTS {
+        return Err(GuardError::FeeTooHigh);
+    }
+    Ok(fee)
 }
 
 /// Ndërton të dhënat e instruksionit (përdoret nga testet; SDK-ja TS ka ekuivalentin e saj).

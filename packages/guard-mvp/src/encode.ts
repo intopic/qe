@@ -1,6 +1,7 @@
 import { Buffer } from 'buffer';
 import { PublicKey, TransactionInstruction } from '@solana/web3.js';
-import { MAX_TOKEN_CHECKS, SYSVAR_INSTRUCTIONS_ID } from './constants.js';
+import { MAX_TOKEN_CHECKS, SYSTEM_PROGRAM_ID, SYSVAR_INSTRUCTIONS_ID } from './constants.js';
+import { guardConfigAddress } from './config.js';
 
 export const GF_CHECK_LAST_IX = 1 << 0;
 export const GF_CHECK_USER_SYS_OWNER = 1 << 1;
@@ -32,23 +33,29 @@ export function encodeAssertPostState(a: AssertPostState): Uint8Array {
   out[10] = a.tokenChecks.length;
   a.tokenChecks.forEach((c, i) => {
     const o = 11 + 10 * i;
-    out[o] = i; // llogaria i-të pas user + sysvar
+    out[o] = i; // llogaria i-të pas 5 llogarive fikse (user, sysvar, config, treasury, system)
     dv.setBigUint64(o + 1, c.minPostAmount, true);
     out[o + 9] = c.flags;
   });
   return out;
 }
 
+/** `treasury` duhet të jetë ai i konfigurimit on-chain (shih `parseGuardConfig`), ndryshe roja dështon. */
 export function createGuardInstruction(
   programId: PublicKey,
   user: PublicKey,
+  treasury: PublicKey,
   a: AssertPostState,
 ): TransactionInstruction {
   return new TransactionInstruction({
     programId,
     keys: [
-      { pubkey: user, isSigner: true, isWritable: false },
+      // User është writable: roja i merr tarifën e mbrojtjes pasi kontrollet kalojnë.
+      { pubkey: user, isSigner: true, isWritable: true },
       { pubkey: SYSVAR_INSTRUCTIONS_ID, isSigner: false, isWritable: false },
+      { pubkey: guardConfigAddress(programId), isSigner: false, isWritable: false },
+      { pubkey: treasury, isSigner: false, isWritable: true },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
       ...a.tokenChecks.map((c) => ({ pubkey: c.account, isSigner: false, isWritable: false })),
     ],
     data: Buffer.from(encodeAssertPostState(a)),
