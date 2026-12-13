@@ -44,10 +44,10 @@ export interface GuardOptions<T extends Transaction | VersionedTransaction> {
   /** Default 50_000 lamports. */
   feeSafetyBuffer?: bigint;
   /**
-   * Tarifa fikse e shërbimit, vetëm kur transaksioni është swap (përdoruesi jep një aset dhe merr një tjetër).
-   * Shtohet si transferim SOL para rojes dhe shfaqet te karta. Pagesat e thjeshta janë falas.
+   * Tarifa fikse e shërbimit për çdo transaksion të mbrojtur (kur ngjitet roja).
+   * Shtohet si transferim SOL para rojes dhe shfaqet te karta. `onlySwaps` e kufizon te swap-et.
    */
-  swapFee?: { recipient: PublicKey; lamports: bigint };
+  serviceFee?: { recipient: PublicKey; lamports: bigint; onlySwaps?: boolean };
 }
 
 export type GuardStatus = 'SAFE' | 'WARN' | 'BLOCKED';
@@ -61,7 +61,7 @@ export interface GuardResult<T extends Transaction | VersionedTransaction> {
   guardAttached: boolean;
   /** Kufijtë që garanton roja on-chain (kur është ngjitur). */
   guarantees?: { assert: AssertPostState; maxSolOut: bigint; payloadBytes: number; addedBytes: number };
-  /** Tarifa e shërbimit që u shtua (vetëm te swap-et, kur u ngjit roja). */
+  /** Tarifa e shërbimit që u shtua (kur u ngjit roja). */
   serviceFee?: { recipient: PublicKey; lamports: bigint };
   /** Rritja e CU-së e aplikuar (nëse kishte SetComputeUnitLimit). */
   computeUnitLimit?: { before: number; after: number };
@@ -379,8 +379,9 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
   const withoutGuards = instructions.filter((ix) => !isGuardIx(ix));
   const legacyMessage = isLegacy || (tx as VersionedTransaction).version === 'legacy';
   const fee =
-    opts.swapFee && opts.swapFee.lamports > 0n && !opts.swapFee.recipient.equals(user) && isSwap(bounds.diffs, preLamports, postLamports)
-      ? opts.swapFee
+    opts.serviceFee && opts.serviceFee.lamports > 0n && !opts.serviceFee.recipient.equals(user) &&
+    (!opts.serviceFee.onlySwaps || isSwap(bounds.diffs, preLamports, postLamports))
+      ? { recipient: opts.serviceFee.recipient, lamports: opts.serviceFee.lamports }
       : undefined;
   const build = (withFee: boolean) => {
     const assert = withFee && fee

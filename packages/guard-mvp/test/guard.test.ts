@@ -165,13 +165,16 @@ describe('Test 2 / Kriteri 7: swap SOL → token i ri (ATA e re) + WSOL i mbyllu
 
     // Tarifa e shërbimit: swap → transferim fiks para rojes, kufiri SOL ulet me aq.
     const feeTo = kp().publicKey;
-    const rf = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID, slippageBps: 50, swapFee: { recipient: feeTo, lamports: 300_000n } });
+    const rf = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID, slippageBps: 50, serviceFee: { recipient: feeTo, lamports: 300_000n } });
     expect(rf.serviceFee).toEqual({ recipient: feeTo, lamports: 300_000n });
     expect(rf.guarantees!.assert.minPostLamports).toBe(postUser - 50_000n - 200n - 300_000n);
     const m = (rf.guardedTx as VersionedTransaction).message;
     const keys = m.getAccountKeys({ addressLookupTableAccounts: [alt] });
     const progs = m.compiledInstructions.map((ci) => keys.get(ci.programIdIndex)!.toBase58());
     expect(progs.slice(-2)).toEqual([SystemProgram.programId.toBase58(), GUARD_ID.toBase58()]);
+    // onlySwaps: swap-i paguan njësoj.
+    const rs = await guardTransaction({ transaction: tx, userPubkey: user, connection: conn, guardProgramId: GUARD_ID, serviceFee: { recipient: feeTo, lamports: 1n, onlySwaps: true } });
+    expect(rs.serviceFee?.lamports).toBe(1n);
   });
 });
 

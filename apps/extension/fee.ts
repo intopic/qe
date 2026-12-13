@@ -1,8 +1,8 @@
-// Tarifa e shërbimit SOL-12: fikse $0.05 për çdo swap, pagesat e thjeshta janë falas.
+// Tarifa e shërbimit SOL-12: fikse $0.05 për çdo transaksion të mbrojtur (kur ngjitet roja).
 // Nuk është cilësim i përdoruesit; ndryshohet këtu dhe publikohet me versionin e ri të extension-it.
 import type { Network } from './settings';
 
-export const SWAP_FEE_USD_CENTS = 5;
+export const SERVICE_FEE_USD_CENTS = 5;
 
 /** Ku shkon tarifa. Bosh = pa tarifë në atë rrjet. Llogaria duhet të ekzistojë (me SOL) në rrjet. */
 export const FEE_RECIPIENT: Record<Network, string> = {
