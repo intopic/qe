@@ -13,8 +13,7 @@ del më shumë SOL/token se sa u pranua, ose ndryshon pronësia/delegimi, Solana
 | `tests/litesvm` | Testet e pranimit 1–5, Assign, swap me ATA të re, bait-and-switch me kohë dhe buxheti CU, mbi binarët SBF me litesvm. |
 | `packages/guard-mvp` | SDK `@sol12/guard-mvp` (TypeScript, @solana/web3.js 1.98): `guardTransaction(...)`. |
 | `apps/demo` | Faqja demo me 3 provat live (pagesë, swap, drainer). |
-| `apps/extension` | Chrome Extension "SOL-12 Guard MVP" (Manifest V3): ndërhyn mbi `window.solana` / Phantom / Backpack / Solflare dhe Wallet Standard. |
-| `apps/e2e` | Test end-to-end në Chrome (Playwright) mbi `solana-test-validator`: faqja demo + extension. |
+| `apps/e2e` | Test end-to-end në Chrome (Playwright) mbi `solana-test-validator`: faqja demo me SDK-në. |
 
 ## Build dhe teste
 
@@ -32,7 +31,7 @@ SOL12_REQUIRE_SBF=1 cargo test -p sol12-litesvm-tests -- --nocapture    # printo
 # 4. SDK
 cd packages/guard-mvp && npm install && npm test && npm run build
 
-# 5. Faqja demo + Chrome Extension → apps/dist/{demo,extension}
+# 5. Faqja demo → apps/dist/demo
 cd apps && npm install && npm run build
 
 # 6. E2E në Chrome mbi validator lokal
@@ -46,7 +45,7 @@ node apps/e2e/demo.e2e.cjs http://127.0.0.1:8899 <GUARD_ID> <DEMO_ID>
 ## CI dhe Devnet me GitHub Actions
 
 `.github/workflows/ci.yml`:
-- **Çdo push / PR:** build SBF, teste native, teste litesvm (me raport CU), SDK, faqja demo + extension.
+- **Çdo push / PR:** build SBF, teste native, teste litesvm (me raport CU), SDK, faqja demo.
 - **Run workflow (workflow_dispatch):** deploy i të dy programeve në Devnet, `init-demo`, pastaj
   `apps/scripts/devnet-e2e.ts` ekzekuton 3 provat on-chain dhe shkruan tabelën te përmbledhja e run-it.
   Faqja demo e konfiguruar ruhet si artifact `sol12-demo-devnet`.
@@ -65,8 +64,6 @@ cd apps && npm run build && node dist/scripts/init-demo.cjs https://api.devnet.s
 # apps/dist/demo/ është faqe statike: mund të hostohet kudo (GitHub Pages, Vercel, etj.)
 ```
 
-Extension: `chrome://extensions` → Developer mode → "Load unpacked" → `apps/dist/extension`, pastaj vendosni
-Program ID-në e rojes te cilësimet (ikona e extension-it).
 
 ## Përdorimi i SDK-së
 
@@ -88,12 +85,12 @@ const result = await guardTransaction({
 
 | # | Kriteri | Gjendja |
 |---|---|---|
-| 1 | Bait-and-switch SOL → `SolBalanceBelowFloor` | ✅ native + litesvm (SBF real) + Chrome E2E (faqja demo dhe extension) |
+| 1 | Bait-and-switch SOL → `SolBalanceBelowFloor` | ✅ native + litesvm (SBF real) + Chrome E2E (faqja demo) |
 | 2 | Bait-and-switch SPL + Token-2022 → `TokenBalanceBelowFloor` | ✅ native + litesvm |
 | 3 | Roja jo e fundit → `GuardNotLastInstruction` (përjashtim: pas rojes lejohen vetëm ix të Lighthouse `L2TExMFKdjpN9kozasaurPirfHy9P8sbXoAN1qA3S95`, që Phantom i shton si assertion) | ✅ native + litesvm |
 | 4 | Roja përmes CPI → `CpiInvocationForbidden` | ✅ native + litesvm |
 | 5 | Sysvar fals → `InvalidSysvarAccount` | ✅ native + litesvm |
-| 6 | PAINS 1–4 në top-level + CPI → 🔴 | ✅ SDK (jsonParsed, raw dhe CompiledInnerInstruction) + extension E2E (Assign) |
+| 6 | PAINS 1–4 në top-level + CPI → 🔴 | ✅ SDK (jsonParsed, raw dhe CompiledInnerInstruction) |
 | 7 | Swap me WSOL + ATA e re, 0.5% slippage → 🟢 | ✅ SDK (mock) + swap demo me ATA të re në litesvm dhe Chrome E2E. Jupiter/Raydium real: pret Devnet/Mainnet |
 | 8 | partialSign → 🟡 pa prekur nënshkrimin | ✅ SDK |
 | 9 | Rritja e CU (+2,000, shih pikën 12) dhe fallback 1232 B → 🟡 | ✅ SDK |
@@ -129,12 +126,8 @@ const result = await guardTransaction({
 
 ## Faza 3: shënime
 
-- **Extension:** dy content script në `document_start`; `inpage.js` ekzekutohet në botën MAIN para çdo skripti të faqes dhe
-  merr cilësimet përmes një `MessagePort` privat, kështu që faqja s'mund ta çaktivizojë. Karta është në Shadow DOM të mbyllur
-  dhe pranon vetëm klikime reale (`isTrusted`). Transaksionet e dApp-it kalohen nëpër bajtë, sepse dApp-i dhe portofoli kanë
-  kopje të ndryshme të web3.js.
-- **Wallet Standard** mbështillet duke kapur eventet `wallet-standard:register-wallet` dhe `app-ready`. E2E-ja teston rrugën
-  `window.solana`; rruga Wallet Standard dhe portofolat realë (Phantom, Backpack, Solflare) duhen provuar me dorë.
+- **Pa extension:** produkti është kontrata on-chain + SDK-ja për wallet-e, DEX-e dhe dApp-e. Partneri thërret
+  `guardTransaction()` para se t'ia tregojë transaksionin përdoruesit; faqja demo tregon pikërisht këtë integrim.
 - **Demo Test 3:** në jetën reale sulmuesi e armon kontratën vetë. Në demo, tx-i "arm" nënshkruhet nga përdoruesi bashkë me
   tx-in e sulmit (`signAllTransactions`), që faqja të mos ketë nevojë për server apo çelës të sulmuesit.
 

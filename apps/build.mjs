@@ -27,19 +27,11 @@ const common = {
 
 rmSync('dist', { recursive: true, force: true });
 mkdirSync('dist/demo', { recursive: true });
-mkdirSync('dist/extension', { recursive: true });
 cpSync('demo/index.html', 'dist/demo/index.html');
 cpSync('demo/config.json', 'dist/demo/config.json');
-cpSync('extension/manifest.json', 'dist/extension/manifest.json');
-cpSync('extension/options.html', 'dist/extension/options.html');
-cpSync('extension/icons', 'dist/extension/icons', { recursive: true });
 
 const builds = [
   { entryPoints: ['demo/main.ts'], outfile: 'dist/demo/main.js' },
-  { entryPoints: ['extension/content.ts'], outfile: 'dist/extension/content.js', inject: [] },
-  { entryPoints: ['extension/inpage.ts'], outfile: 'dist/extension/inpage.js' },
-  { entryPoints: ['extension/options.ts'], outfile: 'dist/extension/options.js', inject: [] },
-  { entryPoints: ['extension/background.ts'], outfile: 'dist/extension/background.js', inject: [] },
 ];
 // Skripti i inicializimit për Node (pas deploy-it).
 for (const name of ['init-demo', 'devnet-e2e']) {

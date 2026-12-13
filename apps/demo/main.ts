@@ -74,7 +74,6 @@ function findProvider(): Provider | null {
   const w = window as unknown as Record<string, any>;
   return w.phantom?.solana ?? w.backpack ?? w.solflare ?? w.solana ?? null;
 }
-const extensionActive = () => !!(window as unknown as Record<string, unknown>).__SOL12_GUARD_EXTENSION__;
 
 async function refreshBalance() {
   if (!user) return;
@@ -90,9 +89,9 @@ async function buildTx(ixs: TransactionInstruction[]) {
   return new VersionedTransaction(new TransactionMessage({ payerKey: user!, recentBlockhash: blockhash, instructions: ixs }).compileToV0Message());
 }
 
-/** Kur mbrojtja është ON dhe s'ka extension, faqja vetë përdor SDK-në. */
+/** Kur mbrojtja është ON, faqja përdor SDK-në (siç do bënte një wallet ose dApp partner). */
 async function protect(tx: VersionedTransaction, slippageBps = 50): Promise<VersionedTransaction | null> {
-  if (!$<HTMLInputElement>('#protect').checked || extensionActive()) return tx;
+  if (!$<HTMLInputElement>('#protect').checked) return tx;
   const r = await guardTransaction({ transaction: tx, userPubkey: user!, connection, guardProgramId: guardId, slippageBps });
   const go = await showGuardCard(r as never, tokenInfo);
   if (!go || !r.guardedTx) {
@@ -174,9 +173,6 @@ async function main() {
   }
   guardId = new PublicKey(cfg.guardProgramId);
   demoId = new PublicKey(cfg.demoProgramId);
-  const ext = () => ($('#ext').hidden = !extensionActive());
-  ext();
-  setTimeout(ext, 1000);
 
   $('#connect').addEventListener('click', async () => {
     provider = findProvider();

@@ -40,7 +40,7 @@ jobs:
       - name: SDK
         working-directory: packages/guard-mvp
         run: npm ci && npm test && npm run build
-      - name: Faqja demo + extension
+      - name: Faqja demo (SDK)
         working-directory: apps
         run: npm ci && npx tsc -p tsconfig.json && npm run build
       - uses: actions/upload-artifact@v4
