@@ -27,11 +27,16 @@ async function main() {
     const { blockhash } = await conn.getLatestBlockhash('confirmed');
     return new VersionedTransaction(new TransactionMessage({ payerKey: user, recentBlockhash: blockhash, instructions: ixs }).compileToV0Message());
   };
+  // Konfirmim me polling (pa websocket): RPC publik i Devnet shpesh refuzon websocket-et me 429.
   const send = async (tx: VersionedTransaction) => {
     tx.sign([kp]);
     const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: true });
-    const c = await conn.confirmTransaction(sig, 'confirmed');
-    return { sig, err: c.value.err };
+    for (let i = 0; i < 60; i++) {
+      const st = (await conn.getSignatureStatuses([sig])).value[0];
+      if (st && (st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized')) return { sig, err: st.err };
+      await new Promise((r) => setTimeout(r, 1_000));
+    }
+    throw new Error(`Transaksioni ${sig} nuk u konfirmua brenda 60 s`);
   };
   const link = (sig: string) => `[${sig.slice(0, 12)}…](https://explorer.solana.com/tx/${sig}?cluster=devnet)`;
   // Tarifa e mbrojtjes: e merr vetë roja on-chain te treasury-ja e konfigurimit.
