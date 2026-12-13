@@ -16,8 +16,8 @@ export const WSOL_MINT = new PublicKey('So11111111111111111111111111111111111111
 export const DEFAULT_GUARD_PROGRAM_ID: PublicKey | null = null;
 
 export const PACKET_DATA_SIZE = 1232;
-/** Roja + tarifa (CPI te System Program) konsumon ~1,800 CU me 2 token checks; 3,000 mbulon edhe 16. */
-export const GUARD_CU_BUMP = 3_000;
+/** Roja + tarifa me çmimin e Pyth konsumon ~2,600 CU me 2 token checks dhe ~4,100 me 16 (litesvm). */
+export const GUARD_CU_BUMP = 5_000;
 export const MAX_CU_LIMIT = 1_400_000;
 export const DEFAULT_CU_PER_IX = 200_000;
 export const DEFAULT_FEE_SAFETY_BUFFER = 50_000n;
@@ -48,6 +48,7 @@ export const GuardErrorCode = {
   InvalidSystemProgram: 0x1211,
   UnauthorizedAdmin: 0x1212,
   FeeTooHigh: 0x1213,
+  InvalidPriceAccount: 0x1214,
 } as const;
 export type GuardErrorName = keyof typeof GuardErrorCode;
 

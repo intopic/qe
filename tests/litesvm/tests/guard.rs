@@ -3,7 +3,7 @@
 //! Kërkon `cargo build-sbf` më parë (krijon `target/deploy/*.so`). Nëse binarët mungojnë,
 //! testet shkruajnë një njoftim dhe kalojnë pa u ekzekutuar, që `cargo test` të mos bjerë në CI pa toolchain SBF.
 
-use blink_state_guard::{error::GuardError, layout::*};
+use blink_state_guard::{error::GuardError, layout::*, price::*};
 use litesvm::LiteSVM;
 use solana_account::{Account, ReadableAccount};
 use solana_address::Address;
@@ -39,25 +39,48 @@ struct Env {
     treasury: Address,
 }
 
-/// Tarifa e mbrojtjes në konfigurimin e testeve (~1 cent).
-const FEE: u64 = 70_000;
+/// Tarifa në USD e testeve: 1 cent.
+const CENT: u32 = 10_000;
+/// SOL/USD i testeve: $125.00 (12_500_000_000 · 10^-8) → 1 cent = 80_000 lamports.
+const SOL_PRICE: i64 = 12_500_000_000;
+const FEE: u64 = 80_000;
+/// Tarifa rezervë kur çmimi i Pyth s'përdoret dot.
+const FALLBACK: u32 = 70_000;
+const PYTH_PRICE: Address = Address::new_from_array(SOL_USD_PRICE_ACCOUNT);
+
+/// Llogari `PriceUpdateV2` e Pyth për SOL/USD, e publikuar `age` sekonda para orës së litesvm.
+fn put_price(svm: &mut LiteSVM, price: i64, age: i64) {
+    let now = svm.get_sysvar::<Clock>().unix_timestamp;
+    let mut d = vec![0u8; 134];
+    d[..8].copy_from_slice(&PRICE_UPDATE_V2_DISCRIMINATOR);
+    d[40] = 1;
+    d[41..73].copy_from_slice(&SOL_USD_FEED_ID);
+    d[73..81].copy_from_slice(&price.to_le_bytes());
+    d[81..89].copy_from_slice(&(price as u64 / 1_000).to_le_bytes());
+    d[89..93].copy_from_slice(&(-8i32).to_le_bytes());
+    d[93..101].copy_from_slice(&(now - age).to_le_bytes());
+    let lamports = svm.minimum_balance_for_rent_exemption(d.len());
+    let owner = Address::new_from_array(PYTH_RECEIVER_ID);
+    svm.set_account(PYTH_PRICE, Account { lamports, data: d, owner, executable: false, rent_epoch: 0 }).unwrap();
+}
 
 fn config_pda() -> Address {
     Address::find_program_address(&[CONFIG_SEED], &GUARD_ID).0
 }
 
 /// Konfigurimi i inicializuar (si pas InitConfig), me treasury rent-exempt.
-fn put_config(svm: &mut LiteSVM, admin: Address, treasury: Address, fee_lamports: u64) {
+fn put_config(svm: &mut LiteSVM, admin: Address, treasury: Address, fallback_fee_lamports: u32, fee_usd_micros: u32) {
     let (key, bump) = Address::find_program_address(&[CONFIG_SEED], &GUARD_ID);
     let mut d = vec![0u8; CONFIG_LEN];
-    write_config(&mut d, &Config { bump, admin: admin.to_bytes(), treasury: treasury.to_bytes(), fee_lamports });
+    write_config(&mut d, &Config { bump, admin: admin.to_bytes(), treasury: treasury.to_bytes(), fallback_fee_lamports, fee_usd_micros });
     let lamports = svm.minimum_balance_for_rent_exemption(CONFIG_LEN);
     svm.set_account(key, Account { lamports, data: d, owner: GUARD_ID, executable: false, rent_epoch: 0 }).unwrap();
 }
 
 fn setup() -> Option<Env> {
     let mut env = setup_without_config()?;
-    put_config(&mut env.svm, Address::new_unique(), env.treasury, FEE);
+    put_config(&mut env.svm, Address::new_unique(), env.treasury, FALLBACK, CENT);
+    put_price(&mut env.svm, SOL_PRICE, 5);
     Some(env)
 }
 
@@ -90,6 +113,7 @@ fn guard_ix(env: &Env, sysvar: &Address, data: Vec<u8>, tokens: &[Address]) -> I
         AccountMeta::new_readonly(config_pda(), false),
         AccountMeta::new(env.treasury, false),
         AccountMeta::new_readonly(SYSTEM, false),
+        AccountMeta::new_readonly(PYTH_PRICE, false),
     ];
     accounts.extend(tokens.iter().map(|t| AccountMeta::new_readonly(*t, false)));
     Instruction { program_id: GUARD_ID, accounts, data }
@@ -313,6 +337,23 @@ fn cu_budget_one_sol_two_tokens() {
     assert_eq!(env.svm.get_balance(&env.treasury).unwrap(), t0 + FEE, "tarifa duhet të arrijë te treasury");
 }
 
+/// Rasti më i rëndë (16 token checks + tarifa me çmimin e Pyth) duhet të futet në rritjen
+/// `GUARD_CU_BUMP` që SDK-ja i shton `SetComputeUnitLimit`.
+#[test]
+fn cu_budget_sixteen_tokens_fits_sdk_bump() {
+    const SDK_GUARD_CU_BUMP: u64 = 5_000;
+    let Some(mut env) = setup() else { return };
+    let user = env.user.pubkey();
+    let mint = put_mint(&mut env.svm, SPL_TOKEN, env.attacker);
+    let accts: Vec<Address> = (0..16).map(|_| put_token_account(&mut env.svm, SPL_TOKEN, mint, user, 1)).collect();
+    let checks: Vec<TokenCheck> =
+        (0..16).map(|i| TokenCheck { account_idx: i, min_post_amount: 1, token_flags: TF }).collect();
+    let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, SOL, &checks), &accts);
+    let cu = send(&mut env, &[guard]).unwrap();
+    println!("CU REPORT: blink-state-guard (1 SOL + 16 token checks + tarifa) = {cu} CU");
+    assert!(cu <= SDK_GUARD_CU_BUMP, "roja konsumoi {cu} CU");
+}
+
 // ─── Programi demo i Devnet: swap i ndershëm dhe bait-and-switch me kohë ───────────────────
 
 fn ata(owner: &Address, mint: &Address) -> Address {
@@ -443,9 +484,10 @@ fn demo_timed_bait_and_switch_reverts() {
 
 const LOADER_V3: Address = Address::from_str_const("BPFLoaderUpgradeab1e11111111111111111111111");
 
-fn config_ix(disc: u8, fee: u64, accounts: Vec<AccountMeta>) -> Instruction {
+fn config_ix(disc: u8, fallback: u32, usd_micros: u32, accounts: Vec<AccountMeta>) -> Instruction {
     let mut data = vec![disc];
-    data.extend_from_slice(&fee.to_le_bytes());
+    data.extend_from_slice(&fallback.to_le_bytes());
+    data.extend_from_slice(&usd_micros.to_le_bytes());
     Instruction { program_id: GUARD_ID, accounts, data }
 }
 
@@ -475,7 +517,7 @@ fn config_init_and_update_are_admin_only() {
     env.svm.set_account(programdata, pd).unwrap();
 
     let treasury = env.treasury;
-    let init = |who: &Keypair, fee: u64| config_ix(IX_INIT_CONFIG, fee, vec![
+    let init = |who: &Keypair, fallback: u32, usd: u32| config_ix(IX_INIT_CONFIG, fallback, usd, vec![
         AccountMeta::new(who.pubkey(), true),
         AccountMeta::new(config_pda(), false),
         AccountMeta::new_readonly(treasury, false),
@@ -483,19 +525,25 @@ fn config_init_and_update_are_admin_only() {
         AccountMeta::new_readonly(programdata, false),
         AccountMeta::new_readonly(SYSTEM, false),
     ]);
-    let ix = init(&intruder, FEE);
+    let ix = init(&intruder, FALLBACK, CENT);
     expect_guard_err(send_as(&mut env, &intruder, &[&intruder], &[ix]), 0, GuardError::UnauthorizedAdmin);
-    let ix = init(&admin, MAX_FEE_LAMPORTS + 1);
+    let ix = init(&admin, MAX_FEE_LAMPORTS as u32 + 1, CENT);
     expect_guard_err(send_as(&mut env, &admin, &[&admin], &[ix]), 0, GuardError::FeeTooHigh);
-    let ix = init(&admin, FEE);
+    let ix = init(&admin, FALLBACK, MAX_FEE_USD_MICROS + 1);
+    expect_guard_err(send_as(&mut env, &admin, &[&admin], &[ix]), 0, GuardError::FeeTooHigh);
+    let ix = init(&admin, FALLBACK, CENT);
     send_as(&mut env, &admin, &[&admin], &[ix]).expect("admini krijon konfigurimin");
     let cfg = parse_config(env.svm.get_account(&config_pda()).unwrap().data()).unwrap();
-    assert_eq!((cfg.admin, cfg.treasury, cfg.fee_lamports), (admin.pubkey().to_bytes(), env.treasury.to_bytes(), FEE));
+    assert_eq!(
+        (cfg.admin, cfg.treasury, cfg.fallback_fee_lamports, cfg.fee_usd_micros),
+        (admin.pubkey().to_bytes(), env.treasury.to_bytes(), FALLBACK, CENT)
+    );
     // S'mund të krijohet dy herë.
-    let ix = init(&admin, 1);
+    let ix = init(&admin, 1, 0);
     assert!(send_as(&mut env, &admin, &[&admin], &[ix]).is_err());
 
     // Roja tani punon dhe paguan tarifën.
+    put_price(&mut env.svm, SOL_PRICE, 5);
     let t0 = env.svm.get_balance(&env.treasury).unwrap();
     let guard = guard_ix(&env, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
     send(&mut env, &[guard]).unwrap();
@@ -504,7 +552,7 @@ fn config_init_and_update_are_admin_only() {
     // UpdateConfig: vetëm admini; admini i ri duhet të nënshkruajë.
     let new_treasury = Address::new_unique();
     env.svm.airdrop(&new_treasury, SOL / 100).unwrap();
-    let update = |who: &Keypair, new_admin: &Keypair, fee: u64| config_ix(IX_UPDATE_CONFIG, fee, vec![
+    let update = |who: &Keypair, new_admin: &Keypair, fallback: u32| config_ix(IX_UPDATE_CONFIG, fallback, 0, vec![
         AccountMeta::new_readonly(who.pubkey(), true),
         AccountMeta::new(config_pda(), false),
         AccountMeta::new_readonly(new_treasury, false),
@@ -512,12 +560,12 @@ fn config_init_and_update_are_admin_only() {
     ]);
     let ix = update(&intruder, &intruder, 0);
     expect_guard_err(send_as(&mut env, &intruder, &[&intruder], &[ix]), 0, GuardError::UnauthorizedAdmin);
-    let ix = update(&admin, &admin, 2 * FEE);
+    let ix = update(&admin, &admin, 2 * FALLBACK);
     send_as(&mut env, &admin, &[&admin], &[ix]).expect("admini ndryshon tarifën dhe treasury-n");
     let cfg = parse_config(env.svm.get_account(&config_pda()).unwrap().data()).unwrap();
-    assert_eq!((cfg.treasury, cfg.fee_lamports), (new_treasury.to_bytes(), 2 * FEE));
+    assert_eq!((cfg.treasury, cfg.fallback_fee_lamports, cfg.fee_usd_micros), (new_treasury.to_bytes(), 2 * FALLBACK, 0));
     // Kalimi i adminit te një çelës tjetër kërkon nënshkrimin e tij.
-    let ix = update(&admin, &intruder, 2 * FEE);
+    let ix = update(&admin, &intruder, 2 * FALLBACK);
     send_as(&mut env, &admin, &[&admin, &intruder], &[ix]).unwrap();
     let cfg = parse_config(env.svm.get_account(&config_pda()).unwrap().data()).unwrap();
     assert_eq!(cfg.admin, intruder.pubkey().to_bytes());
@@ -530,4 +578,31 @@ fn fee_cannot_be_redirected() {
     let mut guard = guard_ix(&env, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
     guard.accounts[3] = AccountMeta::new(env.attacker, false);
     expect_guard_err(send(&mut env, &[guard]), 0, GuardError::InvalidTreasuryAccount);
+}
+
+/// Tarifa ndjek çmimin e Pyth; çmim i vjetër ose llogari që mungon → tarifa rezervë;
+/// llogari çmimi e rreme → refuzim.
+#[test]
+fn fee_follows_pyth_price_with_fallback() {
+    let Some(mut env) = setup() else { return };
+    let paid = |env: &mut Env| -> Result<u64, TransactionError> {
+        let t0 = env.svm.get_balance(&env.treasury).unwrap();
+        let guard = guard_ix(env, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
+        send(env, &[guard])?;
+        Ok(env.svm.get_balance(&env.treasury).unwrap() - t0)
+    };
+    assert_eq!(paid(&mut env), Ok(FEE));
+    // SOL dyfishohet ($250) → gjysma e lamports-ve, i njëjti 1 cent.
+    put_price(&mut env.svm, 2 * SOL_PRICE, 5);
+    assert_eq!(paid(&mut env), Ok(FEE / 2));
+    // Çmim i vjetër → rezervë.
+    put_price(&mut env.svm, SOL_PRICE, MAX_PRICE_AGE_SECS + 1);
+    assert_eq!(paid(&mut env), Ok(FALLBACK as u64));
+    // Llogaria e çmimit s'ekziston (p.sh. rrjet pa Pyth) → rezervë.
+    env.svm.set_account(PYTH_PRICE, Account::default()).unwrap();
+    assert_eq!(paid(&mut env), Ok(FALLBACK as u64));
+    // Llogari tjetër në vend të çmimit zyrtar → gabim.
+    let mut guard = guard_ix(&env, &SYSVAR_IX, encode(GF, 0, &[]), &[]);
+    guard.accounts[ACC_PRICE] = AccountMeta::new_readonly(env.attacker, false);
+    expect_guard_err(send(&mut env, &[guard]), 0, GuardError::InvalidPriceAccount);
 }

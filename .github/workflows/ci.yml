@@ -106,8 +106,11 @@ jobs:
         env:
           # Ndryshohen te Settings → Secrets and variables → Actions → Variables.
           FEE_TREASURY: ${{ vars.FEE_TREASURY || '7fB5ANaMrUFD7hjBCuEqePdodR9e9yRwqpvpMsWZN2Uv' }}
-          PROTECTION_FEE_LAMPORTS: ${{ vars.PROTECTION_FEE_LAMPORTS || '70000' }}
-        run: node dist/scripts/guard-config.cjs https://api.devnet.solana.com "$GUARD_ID" "$RUNNER_TEMP/keys/deployer.json" "$FEE_TREASURY" "$PROTECTION_FEE_LAMPORTS"
+          # Tarifa në mikro-USD (10000 = 1 cent), e konvertuar on-chain me çmimin SOL/USD të Pyth.
+          PROTECTION_FEE_USD_MICROS: ${{ vars.PROTECTION_FEE_USD_MICROS || '10000' }}
+          # Tarifa rezervë kur çmimi i Pyth mungon ose është më i vjetër se 5 minuta.
+          PROTECTION_FEE_FALLBACK_LAMPORTS: ${{ vars.PROTECTION_FEE_FALLBACK_LAMPORTS || '70000' }}
+        run: node dist/scripts/guard-config.cjs https://api.devnet.solana.com "$GUARD_ID" "$RUNNER_TEMP/keys/deployer.json" "$FEE_TREASURY" "$PROTECTION_FEE_FALLBACK_LAMPORTS" "$PROTECTION_FEE_USD_MICROS"
       - name: Init demo (Test-USDC + config.json)
         working-directory: apps
         run: node dist/scripts/init-demo.cjs https://api.devnet.solana.com devnet "$GUARD_ID" "$DEMO_ID" "$RUNNER_TEMP/keys/deployer.json"

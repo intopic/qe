@@ -1,5 +1,5 @@
 //! Teste native të logjikës (pa SBF). Testet end-to-end me litesvm janë te `tests/litesvm.rs`.
-use crate::{error::GuardError as E, layout::*, verify::*};
+use crate::{error::GuardError as E, layout::*, price::*, verify::*};
 use std::vec::Vec;
 
 const PROGRAM: [u8; 32] = [7u8; 32];
@@ -9,6 +9,9 @@ const OTHER_PROGRAM: [u8; 32] = [5u8; 32];
 const TREASURY: [u8; 32] = [0x77; 32];
 const ADMIN: [u8; 32] = [0x44; 32];
 const FEE: u64 = 70_000;
+const NOW: i64 = 1_765_000_000;
+/// 1 cent në mikro-USD.
+const CENT: u32 = 10_000;
 
 #[derive(Clone)]
 struct Mock {
@@ -70,18 +73,33 @@ fn token_acct(program: [u8; 32], owner: [u8; 32], amount: u64) -> Mock {
     Mock { key: [0xAA; 32], owner: program, signer: false, lamports: 2_039_280, data: d }
 }
 
-fn config_acct(fee: u64) -> Mock {
+fn config_acct(fallback: u32, usd_micros: u32) -> Mock {
     let mut d = vec![0u8; CONFIG_LEN];
-    write_config(&mut d, &Config { bump: 254, admin: ADMIN, treasury: TREASURY, fee_lamports: fee });
+    write_config(&mut d, &Config { bump: 254, admin: ADMIN, treasury: TREASURY, fallback_fee_lamports: fallback, fee_usd_micros: usd_micros });
     Mock { key: [0xC0; 32], owner: PROGRAM, signer: false, lamports: 1_405_920, data: d }
 }
 fn treasury() -> Mock { Mock { key: TREASURY, owner: SYSTEM_PROGRAM_ID, signer: false, lamports: 1_000_000, data: Vec::new() } }
 fn system() -> Mock { Mock { key: SYSTEM_PROGRAM_ID, owner: [0; 32], signer: false, lamports: 1, data: Vec::new() } }
 
-/// [user, sysvar, tokens...] → [user, sysvar, config, treasury, system, tokens...].
+/// Llogari `PriceUpdateV2` e Pyth: çmimi SOL/USD = price · 10^expo.
+fn price_acct(price: i64, conf: u64, expo: i32, publish_time: i64) -> Mock {
+    let mut d = vec![0u8; 134];
+    d[..8].copy_from_slice(&PRICE_UPDATE_V2_DISCRIMINATOR);
+    d[40] = 1;
+    d[41..73].copy_from_slice(&SOL_USD_FEED_ID);
+    d[73..81].copy_from_slice(&price.to_le_bytes());
+    d[81..89].copy_from_slice(&conf.to_le_bytes());
+    d[89..93].copy_from_slice(&expo.to_le_bytes());
+    d[93..101].copy_from_slice(&publish_time.to_le_bytes());
+    Mock { key: SOL_USD_PRICE_ACCOUNT, owner: PYTH_RECEIVER_ID, signer: false, lamports: 1, data: d }
+}
+/// SOL = $150.00, i freskët.
+fn sol_150() -> Mock { price_acct(15_000_000_000, 5_000_000, -8, NOW - 10) }
+
+/// [user, sysvar, tokens...] → [user, sysvar, config, treasury, system, price, tokens...].
 fn full(accts: &[Mock]) -> Vec<Mock> {
     let mut v = accts[..2.min(accts.len())].to_vec();
-    v.extend([config_acct(FEE), treasury(), system()]);
+    v.extend([config_acct(FEE as u32, 0), treasury(), system(), sol_150()]);
     v.extend_from_slice(accts.get(2..).unwrap_or(&[]));
     v
 }
@@ -96,7 +114,7 @@ const ALL_GF: u8 = GF_CHECK_LAST_IX | GF_CHECK_USER_SYS_OWNER;
 
 fn tc(idx: u8, min: u64) -> TokenCheck { TokenCheck { account_idx: idx, min_post_amount: min, token_flags: ALL_TF } }
 
-fn run(accts: &[Mock], data: &[u8]) -> Result<(), E> { verify(&PROGRAM, &full(accts), data, 1).map(|_| ()) }
+fn run(accts: &[Mock], data: &[u8]) -> Result<(), E> { verify(&PROGRAM, &full(accts), data, 1, NOW).map(|_| ()) }
 
 #[test]
 fn program_id_constants_match_base58() {
@@ -155,9 +173,9 @@ fn lighthouse_after_guard_allowed_others_not() {
 #[test]
 fn cpi_invocation_reverts() {
     let sys = sysvar_acct(sysvar_data(&[(OTHER_PROGRAM, 0), (ATTACKER, 3)], 1));
-    assert_eq!(verify(&PROGRAM, &full(&[user(10), sys.clone()]), &encode(ALL_GF, 0, &[]), 2), Err(E::CpiInvocationForbidden));
+    assert_eq!(verify(&PROGRAM, &full(&[user(10), sys.clone()]), &encode(ALL_GF, 0, &[]), 2, NOW), Err(E::CpiInvocationForbidden));
     // Edhe nëse stack height do raportohej 1, program id-ja në sysvar e kap.
-    assert_eq!(verify(&PROGRAM, &full(&[user(10), sys]), &encode(ALL_GF, 0, &[]), 1), Err(E::CpiInvocationForbidden));
+    assert_eq!(verify(&PROGRAM, &full(&[user(10), sys]), &encode(ALL_GF, 0, &[]), 1, NOW), Err(E::CpiInvocationForbidden));
 }
 
 // Kriteri 5: sysvar fals.
@@ -288,10 +306,12 @@ fn fuzz_no_panics() {
         let mut t = token_acct(if rnd() % 2 == 0 { SPL_TOKEN_ID } else { TOKEN_2022_ID }, USER, rnd());
         let tl = 100 + (rnd() % 120) as usize;
         t.data.resize(tl, rnd() as u8);
-        let mut cfg = config_acct(rnd() % 20_000_000);
+        let mut cfg = config_acct(rnd() as u32, rnd() as u32);
         cfg.data.truncate((rnd() % 80) as usize);
-        let accts = [user(rnd()), sysvar_acct(sys), cfg, treasury(), system(), t.clone(), t];
-        let _ = verify(&PROGRAM, &accts, &data, rnd() % 3);
+        let mut px = price_acct(rnd() as i64, rnd(), (rnd() % 40) as i32 - 20, NOW - (rnd() % 600) as i64);
+        px.data.truncate((rnd() % 140) as usize);
+        let accts = [user(rnd()), sysvar_acct(sys), cfg, treasury(), system(), px, t.clone(), t];
+        let _ = verify(&PROGRAM, &accts, &data, rnd() % 3, NOW);
     }
 }
 
@@ -311,7 +331,7 @@ fn golden_vector_matches_sdk() {
 #[test]
 fn verify_returns_configured_fee() {
     let accts = full(&[user(10), std_sysvar()]);
-    assert_eq!(verify(&PROGRAM, &accts, &encode(ALL_GF, 0, &[]), 1), Ok(FEE));
+    assert_eq!(verify(&PROGRAM, &accts, &encode(ALL_GF, 0, &[]), 1, NOW), Ok(FEE));
 }
 
 #[test]
@@ -321,32 +341,44 @@ fn fee_accounts_are_validated() {
     // Konfigurim i rremë: pronar tjetër, format i gabuar.
     let mut a = base();
     a[ACC_CONFIG].owner = ATTACKER;
-    assert_eq!(verify(&PROGRAM, &a, &data, 1), Err(E::InvalidConfigAccount));
+    assert_eq!(verify(&PROGRAM, &a, &data, 1, NOW), Err(E::InvalidConfigAccount));
     let mut a = base();
     a[ACC_CONFIG].data[0] = 0;
-    assert_eq!(verify(&PROGRAM, &a, &data, 1), Err(E::InvalidConfigAccount));
+    assert_eq!(verify(&PROGRAM, &a, &data, 1, NOW), Err(E::InvalidConfigAccount));
     // Tarifa s'mund të devijohet te një llogari tjetër.
     let mut a = base();
     a[ACC_TREASURY].key = ATTACKER;
-    assert_eq!(verify(&PROGRAM, &a, &data, 1), Err(E::InvalidTreasuryAccount));
+    assert_eq!(verify(&PROGRAM, &a, &data, 1, NOW), Err(E::InvalidTreasuryAccount));
     let mut a = base();
     a[ACC_SYSTEM].key = ATTACKER;
-    assert_eq!(verify(&PROGRAM, &a, &data, 1), Err(E::InvalidSystemProgram));
+    assert_eq!(verify(&PROGRAM, &a, &data, 1, NOW), Err(E::InvalidSystemProgram));
     // Pa llogaritë e tarifës: s'ka roje.
-    assert_eq!(verify(&PROGRAM, &[user(10), std_sysvar()], &data, 1), Err(E::NotEnoughAccounts));
+    assert_eq!(verify(&PROGRAM, &[user(10), std_sysvar()], &data, 1, NOW), Err(E::NotEnoughAccounts));
 }
 
 #[test]
 fn config_roundtrip_and_fee_cap() {
-    let c = Config { bump: 7, admin: ADMIN, treasury: TREASURY, fee_lamports: 70_000 };
+    let c = Config { bump: 7, admin: ADMIN, treasury: TREASURY, fallback_fee_lamports: 70_000, fee_usd_micros: CENT };
     let mut d = [0u8; CONFIG_LEN];
     write_config(&mut d, &c);
     assert_eq!(parse_config(&d), Ok(c));
     assert_eq!(parse_config(&d[..CONFIG_LEN - 1]), Err(E::InvalidConfigAccount));
-    let ix = |disc: u8, fee: u64| { let mut v = std::vec![disc]; v.extend_from_slice(&fee.to_le_bytes()); v };
-    assert_eq!(parse_fee_ix(&ix(IX_INIT_CONFIG, MAX_FEE_LAMPORTS), IX_INIT_CONFIG), Ok(MAX_FEE_LAMPORTS));
-    assert_eq!(parse_fee_ix(&ix(IX_INIT_CONFIG, MAX_FEE_LAMPORTS + 1), IX_INIT_CONFIG), Err(E::FeeTooHigh));
-    assert_eq!(parse_fee_ix(&ix(IX_UPDATE_CONFIG, 1), IX_INIT_CONFIG), Err(E::InvalidInstructionData));
+    // Konfigurimi i vjetër (u64 fee = 70_000) lexohet si rezervë 70_000 dhe 0 USD: e njëjta sjellje.
+    let mut old = d;
+    old[66..74].copy_from_slice(&70_000u64.to_le_bytes());
+    let o = parse_config(&old).unwrap();
+    assert_eq!((o.fallback_fee_lamports, o.fee_usd_micros), (70_000, 0));
+    let ix = |disc: u8, fallback: u32, usd: u32| {
+        let mut v = std::vec![disc];
+        v.extend_from_slice(&fallback.to_le_bytes());
+        v.extend_from_slice(&usd.to_le_bytes());
+        v
+    };
+    let max = MAX_FEE_LAMPORTS as u32;
+    assert_eq!(parse_fee_ix(&ix(IX_INIT_CONFIG, max, MAX_FEE_USD_MICROS), IX_INIT_CONFIG), Ok((max, MAX_FEE_USD_MICROS)));
+    assert_eq!(parse_fee_ix(&ix(IX_INIT_CONFIG, max + 1, CENT), IX_INIT_CONFIG), Err(E::FeeTooHigh));
+    assert_eq!(parse_fee_ix(&ix(IX_INIT_CONFIG, 1, MAX_FEE_USD_MICROS + 1), IX_INIT_CONFIG), Err(E::FeeTooHigh));
+    assert_eq!(parse_fee_ix(&ix(IX_UPDATE_CONFIG, 1, 1), IX_INIT_CONFIG), Err(E::InvalidInstructionData));
 }
 
 #[test]
@@ -367,4 +399,69 @@ fn upgrade_authority_is_read_from_program_data() {
     let mut frozen = pdata.clone();
     frozen.data[12] = 0;
     assert_eq!(upgrade_authority(&PROGRAM, &program, &frozen), Err(E::UnauthorizedAdmin));
+}
+
+// ── Tarifa në USD me çmimin e Pyth ──────────────────────────────────────────
+
+fn cfg(fallback: u32, usd: u32) -> Config {
+    Config { bump: 1, admin: ADMIN, treasury: TREASURY, fallback_fee_lamports: fallback, fee_usd_micros: usd }
+}
+
+#[test]
+fn one_cent_follows_the_sol_price() {
+    // $0.01 / $150 = 66_666 lamports; $0.01 / $75 = 133_333; $0.01 / $300 = 33_333.
+    assert_eq!(protection_fee(&cfg(70_000, CENT), &sol_150(), NOW), Ok(66_666));
+    assert_eq!(protection_fee(&cfg(70_000, CENT), &price_acct(7_500_000_000, 0, -8, NOW), NOW), Ok(133_333));
+    assert_eq!(protection_fee(&cfg(70_000, CENT), &price_acct(300_000, 0, -3, NOW), NOW), Ok(33_333));
+    // Rruga e plotë: verify kthen tarifën e llogaritur nga çmimi.
+    let mut a = full(&[user(10), std_sysvar()]);
+    a[ACC_CONFIG] = config_acct(70_000, CENT);
+    assert_eq!(verify(&PROGRAM, &a, &encode(ALL_GF, 0, &[]), 1, NOW), Ok(66_666));
+    // Çmim absurd i ulët → kufiri i sipërm MAX_FEE_LAMPORTS.
+    assert_eq!(protection_fee(&cfg(70_000, MAX_FEE_USD_MICROS), &price_acct(1, 0, -8, NOW), NOW), Ok(MAX_FEE_LAMPORTS));
+}
+
+#[test]
+fn bad_price_data_uses_the_fallback() {
+    let c = cfg(70_000, CENT);
+    let fb = Ok(70_000);
+    assert_eq!(protection_fee(&c, &price_acct(15_000_000_000, 0, -8, NOW - MAX_PRICE_AGE_SECS - 1), NOW), fb); // i vjetër
+    assert_eq!(protection_fee(&c, &price_acct(15_000_000_000, 400_000_000, -8, NOW), NOW), fb); // conf > 2%
+    assert_eq!(protection_fee(&c, &price_acct(0, 0, -8, NOW), NOW), fb);
+    assert_eq!(protection_fee(&c, &price_acct(-5, 0, -8, NOW), NOW), fb);
+    assert_eq!(protection_fee(&c, &price_acct(15, 0, 3, NOW), NOW), fb);
+    let mut p = sol_150();
+    p.owner = ATTACKER; // e njëjta adresë s'mund të ketë pronar tjetër, por kontrollohet gjithsesi
+    assert_eq!(protection_fee(&c, &p, NOW), fb);
+    let mut p = sol_150();
+    p.data[40] = 0; // verifikim Partial
+    assert_eq!(protection_fee(&c, &p, NOW), fb);
+    let mut p = sol_150();
+    p.data[41] ^= 1; // feed tjetër
+    assert_eq!(protection_fee(&c, &p, NOW), fb);
+    let mut p = sol_150();
+    p.data.truncate(100);
+    assert_eq!(protection_fee(&c, &p, NOW), fb);
+    // Llogaria e çmimit që nuk ekziston ende: rezervë.
+    let empty = Mock { key: SOL_USD_PRICE_ACCOUNT, owner: SYSTEM_PROGRAM_ID, signer: false, lamports: 0, data: Vec::new() };
+    assert_eq!(protection_fee(&c, &empty, NOW), fb);
+    // fee_usd_micros = 0: vetëm tarifa fikse, edhe me çmim të vlefshëm.
+    assert_eq!(protection_fee(&cfg(5_000, 0), &sol_150(), NOW), Ok(5_000));
+}
+
+#[test]
+fn price_account_cannot_be_swapped() {
+    // Një llogari me të dhëna "të mira" por në adresë tjetër (p.sh. çmim i falsifikuar) refuzohet.
+    let mut fake = price_acct(1_000_000_000_000_000, 0, -8, NOW);
+    fake.key = ATTACKER;
+    assert_eq!(protection_fee(&cfg(70_000, CENT), &fake, NOW), Err(E::InvalidPriceAccount));
+    let mut a = full(&[user(10), std_sysvar()]);
+    a[ACC_PRICE].key = ATTACKER;
+    assert_eq!(verify(&PROGRAM, &a, &encode(ALL_GF, 0, &[]), 1, NOW), Err(E::InvalidPriceAccount));
+}
+
+#[test]
+fn pyth_constants_match_base58() {
+    assert_eq!(PYTH_RECEIVER_ID, b58("rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ"));
+    assert_eq!(SOL_USD_PRICE_ACCOUNT, b58("7UVimffxr9ow1uXYxsr4LHAcV58mLzhmwaeKvJ1pjLiE"));
 }

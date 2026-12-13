@@ -8,21 +8,44 @@ import {
 import { GuardConnection } from '../src/guard.js';
 import { SPL_TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID } from '../src/constants.js';
 import { CONFIG_LEN, guardConfigAddress } from '../src/config.js';
+import { PRICE_UPDATE_V2_DISCRIMINATOR, PYTH_RECEIVER_ID, SOL_USD_FEED_ID, SOL_USD_PRICE_ACCOUNT } from '../src/price.js';
 
 export const BLOCKHASH = '11111111111111111111111111111111';
 export const GUARD_ID = new PublicKey('GuardSo1121111111111111111111111111111111111');
 export const GUARD_CONFIG = guardConfigAddress(GUARD_ID);
 export const TREASURY = new PublicKey('Treasury11111111111111111111111111111111111');
-export const PROTECTION_FEE = 70_000n;
+/** 1 cent në mikro-USD. */
+export const CENT = 10_000n;
+/** SOL/USD = $125 (12_500_000_000 · 10^-8) → 1 cent = 80_000 lamports. */
+export const SOL_PRICE = 12_500_000_000n;
+export const PROTECTION_FEE = 80_000n;
+export const FALLBACK_FEE = 70_000n;
 
-export function guardConfigAcct(feeLamports: bigint, owner: PublicKey = GUARD_ID): Acct {
+export function guardConfigAcct(fallbackFeeLamports: bigint, feeUsdMicros: bigint = CENT, owner: PublicKey = GUARD_ID): Acct {
   const data = new Uint8Array(CONFIG_LEN);
   data[0] = 0xc0;
   data.set(Keypair.generate().publicKey.toBytes(), 2);
   data.set(TREASURY.toBytes(), 34);
-  new DataView(data.buffer).setBigUint64(66, feeLamports, true);
+  const v = new DataView(data.buffer);
+  v.setUint32(66, Number(fallbackFeeLamports), true);
+  v.setUint32(70, Number(feeUsdMicros), true);
   return { lamports: 1_405_920n, owner, data };
 }
+
+/** Llogari `PriceUpdateV2` e Pyth për SOL/USD, e publikuar `ageSecs` më parë. */
+export function solUsdPriceAcct(price: bigint = SOL_PRICE, ageSecs = 5): Acct {
+  const data = new Uint8Array(134);
+  data.set(PRICE_UPDATE_V2_DISCRIMINATOR, 0);
+  data[40] = 1;
+  data.set(Uint8Array.from(Buffer.from(SOL_USD_FEED_ID, 'hex')), 41);
+  const v = new DataView(data.buffer);
+  v.setBigInt64(73, price, true);
+  v.setBigUint64(81, price / 1_000n, true);
+  v.setInt32(89, -8, true);
+  v.setBigInt64(93, BigInt(Math.floor(Date.now() / 1000) - ageSecs), true);
+  return { lamports: 1_000_000n, owner: PYTH_RECEIVER_ID, data };
+}
+export const SOL_USD_PRICE = SOL_USD_PRICE_ACCOUNT;
 export const SOL = 1_000_000_000n;
 
 export interface Acct {
@@ -78,7 +101,8 @@ export class MockConnection implements GuardConnection {
     public alts: AddressLookupTableAccount[] = [],
   ) {
     // Konfigurimi on-chain i rojes, si pas InitConfig.
-    if (!state.has(GUARD_CONFIG.toBase58())) state.set(GUARD_CONFIG.toBase58(), guardConfigAcct(PROTECTION_FEE));
+    if (!state.has(GUARD_CONFIG.toBase58())) state.set(GUARD_CONFIG.toBase58(), guardConfigAcct(FALLBACK_FEE));
+    if (!state.has(SOL_USD_PRICE_ACCOUNT.toBase58())) state.set(SOL_USD_PRICE_ACCOUNT.toBase58(), solUsdPriceAcct());
   }
 
   async getMultipleAccountsInfo(keys: PublicKey[]): Promise<(AccountInfo<Buffer> | null)[]> {

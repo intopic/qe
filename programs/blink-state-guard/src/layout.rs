@@ -3,7 +3,7 @@
 //! ## `AssertPostState` (0x01)
 //!
 //! Llogaritë: `[0]` user (signer, writable), `[1]` Sysvar Instructions, `[2]` config PDA `["config"]`,
-//! `[3]` treasury (writable), `[4]` System Program, `[5..]` llogaritë token.
+//! `[3]` treasury (writable), `[4]` System Program, `[5]` çmimi SOL/USD i Pyth, `[6..]` llogaritë token.
 //!
 //! ```text
 //! 0      u8   discriminator  = 0x01
@@ -22,7 +22,8 @@
 //!
 //! ```text
 //! 0     u8   discriminator
-//! 1..9  u64  fee_lamports (LE), maksimumi MAX_FEE_LAMPORTS
+//! 1..5  u32  fallback_fee_lamports (LE), maksimumi MAX_FEE_LAMPORTS
+//! 5..9  u32  fee_usd_micros (LE; 10_000 = 1 cent), maksimumi MAX_FEE_USD_MICROS; 0 = vetëm tarifa fikse
 //! ```
 //! InitConfig: `[0]` upgrade authority (signer, writable), `[1]` config PDA (writable), `[2]` treasury,
 //! `[3]` ky program, `[4]` ProgramData i tij, `[5]` System Program.
@@ -36,7 +37,8 @@
 //! 1       u8   bump
 //! 2..34   [32] admin
 //! 34..66  [32] treasury
-//! 66..74  u64  fee_lamports (LE)
+//! 66..70  u32  fallback_fee_lamports (LE): tarifa fikse kur çmimi i Pyth s'përdoret dot
+//! 70..74  u32  fee_usd_micros (LE): tarifa në USD, e konvertuar me çmimin SOL/USD të Pyth
 //! ```
 
 use crate::error::GuardError;
@@ -52,13 +54,16 @@ pub const ACC_SYSVAR: usize = 1;
 pub const ACC_CONFIG: usize = 2;
 pub const ACC_TREASURY: usize = 3;
 pub const ACC_SYSTEM: usize = 4;
-pub const TOKEN_ACCOUNTS_BASE: usize = 5;
+pub const ACC_PRICE: usize = 5;
+pub const TOKEN_ACCOUNTS_BASE: usize = 6;
 
 pub const CONFIG_SEED: &[u8] = b"config";
 pub const CONFIG_DISCRIMINATOR: u8 = 0xC0;
 pub const CONFIG_LEN: usize = 74;
 /// Kufi i sipërm i tarifës (0.01 SOL): edhe një admin i komprometuar s'mund të marrë më shumë.
 pub const MAX_FEE_LAMPORTS: u64 = 10_000_000;
+/// Kufi i sipërm i tarifës në USD ($0.10).
+pub const MAX_FEE_USD_MICROS: u32 = 100_000;
 pub const HEADER_LEN: usize = 11;
 pub const TOKEN_CHECK_LEN: usize = 10;
 pub const MAX_TOKEN_CHECKS: usize = 16;
@@ -129,7 +134,13 @@ pub struct Config {
     pub bump: u8,
     pub admin: [u8; 32],
     pub treasury: [u8; 32],
-    pub fee_lamports: u64,
+    pub fallback_fee_lamports: u32,
+    pub fee_usd_micros: u32,
+}
+
+#[inline(always)]
+fn read_u32(d: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
 }
 
 pub fn parse_config(d: &[u8]) -> Result<Config, GuardError> {
@@ -140,7 +151,7 @@ pub fn parse_config(d: &[u8]) -> Result<Config, GuardError> {
     let mut treasury = [0u8; 32];
     admin.copy_from_slice(&d[2..34]);
     treasury.copy_from_slice(&d[34..66]);
-    Ok(Config { bump: d[1], admin, treasury, fee_lamports: read_u64(d, 66) })
+    Ok(Config { bump: d[1], admin, treasury, fallback_fee_lamports: read_u32(d, 66), fee_usd_micros: read_u32(d, 70) })
 }
 
 pub fn write_config(d: &mut [u8], c: &Config) {
@@ -148,19 +159,20 @@ pub fn write_config(d: &mut [u8], c: &Config) {
     d[1] = c.bump;
     d[2..34].copy_from_slice(&c.admin);
     d[34..66].copy_from_slice(&c.treasury);
-    d[66..74].copy_from_slice(&c.fee_lamports.to_le_bytes());
+    d[66..70].copy_from_slice(&c.fallback_fee_lamports.to_le_bytes());
+    d[70..74].copy_from_slice(&c.fee_usd_micros.to_le_bytes());
 }
 
-/// Lexon `fee_lamports` nga InitConfig / UpdateConfig dhe zbaton kufirin.
-pub fn parse_fee_ix(data: &[u8], discriminator: u8) -> Result<u64, GuardError> {
+/// Lexon (fallback_fee_lamports, fee_usd_micros) nga InitConfig / UpdateConfig dhe zbaton kufijtë.
+pub fn parse_fee_ix(data: &[u8], discriminator: u8) -> Result<(u32, u32), GuardError> {
     if data.len() != CONFIG_IX_LEN || data[0] != discriminator {
         return Err(GuardError::InvalidInstructionData);
     }
-    let fee = read_u64(data, 1);
-    if fee > MAX_FEE_LAMPORTS {
+    let (fallback, usd) = (read_u32(data, 1), read_u32(data, 5));
+    if fallback as u64 > MAX_FEE_LAMPORTS || usd > MAX_FEE_USD_MICROS {
         return Err(GuardError::FeeTooHigh);
     }
-    Ok(fee)
+    Ok((fallback, usd))
 }
 
 /// Ndërton të dhënat e instruksionit (përdoret nga testet; SDK-ja TS ka ekuivalentin e saj).

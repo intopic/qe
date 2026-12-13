@@ -122,11 +122,13 @@ fn ix_program_id(sysvar_data: &[u8], i: usize) -> Result<&[u8; 32], GuardError> 
 /// nga user te treasury pasi të gjitha kontrollet kanë kaluar. Renditja e llogarive: shih `layout`.
 ///
 /// * `stack_height` vjen nga syscall-i `sol_get_stack_height` (1 = top-level).
+/// * `now` është `Clock::unix_timestamp`, për freskinë e çmimit të Pyth.
 pub fn verify<A: Account>(
     program_id: &[u8; 32],
     accounts: &[A],
     data: &[u8],
     stack_height: u64,
+    now: i64,
 ) -> Result<u64, GuardError> {
     let header = parse_header(data)?;
     // Mbrojtja kundër CPI vjen e para: vetëm stack height garanton që nuk jemi brenda CPI
@@ -157,6 +159,7 @@ pub fn verify<A: Account>(
     if accounts[ACC_SYSTEM].key() != &SYSTEM_PROGRAM_ID {
         return Err(GuardError::InvalidSystemProgram);
     }
+    let fee = crate::price::protection_fee(&cfg, &accounts[ACC_PRICE], now)?;
 
     // 2. Pozicioni i rojes në transaksion (sysvar i vërtetë, e fundit, program id i saj).
     if sysvar.key() != &SYSVAR_INSTRUCTIONS_ID {
@@ -181,7 +184,7 @@ pub fn verify<A: Account>(
             .ok_or(GuardError::InvalidAccountIndex)?;
         check_token_account(acct, user_key, &c)?;
     }
-    Ok(cfg.fee_lamports)
+    Ok(fee)
 }
 
 /// Upgrade authority e programit, e lexuar nga llogaria e programit dhe ProgramData e saj

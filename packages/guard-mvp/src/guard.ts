@@ -28,6 +28,7 @@ import { computeBounds, TokenDiff } from './bounds.js';
 import { AssertPostState, createGuardInstruction, encodeAssertPostState } from './encode.js';
 import { jupiterSlippage } from './jupiter.js';
 import { GuardConfig, guardConfigAddress, parseGuardConfig } from './config.js';
+import { parseSolUsdPrice, protectionFeeLamports, SOL_USD_PRICE_ACCOUNT } from './price.js';
 
 /** Vetëm metodat RPC që përdor SDK-ja (lehtëson mock-et dhe përshtatjen me portofola). */
 export type GuardConnection = Pick<Connection, 'getMultipleAccountsInfo' | 'getAddressLookupTable' | 'simulateTransaction'>;
@@ -55,7 +56,7 @@ export interface GuardResult<T extends Transaction | VersionedTransaction> {
   guardAttached: boolean;
   /** Kufijtë që garanton roja on-chain (kur është ngjitur). */
   guarantees?: { assert: AssertPostState; maxSolOut: bigint; payloadBytes: number; addedBytes: number };
-  /** Tarifa e mbrojtjes që merr roja on-chain nëse transaksioni kalon (nga konfigurimi i programit). */
+  /** Tarifa e mbrojtjes që merr roja on-chain nëse transaksioni kalon (1 cent me çmimin e Pyth, ose tarifa rezervë). */
   protectionFee?: bigint;
   /** Rritja e CU-së e aplikuar (nëse kishte SetComputeUnitLimit). */
   computeUnitLimit?: { before: number; after: number };
@@ -182,13 +183,14 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
   const expectedFee = 5_000n * BigInt(message.header.numRequiredSignatures) + priorityFee(limitBefore);
 
   // ── Gjendja para ekzekutimit ──────────────────────────────────────────────
-  // Konfigurimi i rojes (treasury + tarifa) lexohet në të njëjtën thirrje RPC.
+  // Konfigurimi i rojes (treasury + tarifa) dhe çmimi SOL/USD lexohen në të njëjtën thirrje RPC.
   const configKey = guardProgramId ? guardConfigAddress(guardProgramId) : null;
   pause();
-  const fetched = await getAccounts(connection, configKey ? [...keys, configKey] : keys);
+  const fetched = await getAccounts(connection, configKey ? [...keys, configKey, SOL_USD_PRICE_ACCOUNT] : keys);
   resume();
   const preList = fetched.slice(0, keys.length);
   const guardConfig: GuardConfig | null = configKey ? parseGuardConfig(guardProgramId!, fetched[keys.length] ?? null) : null;
+  const solUsd = parseSolUsdPrice(fetched[keys.length + 1] ?? null, BigInt(Math.floor(Date.now() / 1000)));
   const pre = new Map<string, AccountState | null>();
   keys.forEach((k, i) => pre.set(k.toBase58(), preList[i] ?? null));
   const userKey = user.toBase58();
@@ -408,14 +410,17 @@ export async function guardTransaction<T extends Transaction | VersionedTransact
   } else {
     guardedTx = new VersionedTransaction(guardedMsg) as T;
   }
+  const protectionFee = protectionFeeLamports(guardConfig, solUsd);
+  // Ora e rrjetit mund të ndryshojë pak nga e jona: humbja maksimale merr më të madhen e dy tarifave.
+  const maxFee = protectionFee > guardConfig.fallbackFeeLamports ? protectionFee : guardConfig.fallbackFeeLamports;
   return finish(guardedTx, true, {
     computeUnitLimit: cuInfo,
-    protectionFee: guardConfig.feeLamports,
+    protectionFee,
     txSize: { before: sizeBefore, after: sizeAfter },
     guarantees: {
       assert: bounds.assert,
       // Roja kontrollon bilancin para tarifës, pastaj e merr: humbja maksimale e përfshin.
-      maxSolOut: (preLamports > bounds.assert.minPostLamports ? preLamports - bounds.assert.minPostLamports : 0n) + guardConfig.feeLamports,
+      maxSolOut: (preLamports > bounds.assert.minPostLamports ? preLamports - bounds.assert.minPostLamports : 0n) + maxFee,
       payloadBytes: encodeAssertPostState(bounds.assert).length,
       addedBytes: sizeAfter - sizeBefore,
     },

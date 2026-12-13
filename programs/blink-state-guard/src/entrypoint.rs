@@ -6,7 +6,7 @@ use crate::{
 use pinocchio::{
     cpi::{Seed, Signer},
     no_allocator, nostd_panic_handler, program_entrypoint,
-    sysvars::{rent::Rent, Sysvar},
+    sysvars::{clock::Clock, rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::{CreateAccount, Transfer};
@@ -76,7 +76,7 @@ fn assert_post_state(program_id: &Address, accounts: &[AccountView], data: &[u8]
     }
     // SAFETY: elementet 0..n janë inicializuar më sipër.
     let views: &[View] = unsafe { core::slice::from_raw_parts(views.as_ptr() as *const View, n) };
-    let fee = verify(program_id.as_array(), views, data, stack_height())?;
+    let fee = verify(program_id.as_array(), views, data, stack_height(), Clock::get()?.unix_timestamp)?;
 
     // Tarifa merret vetëm pasi kontrollet kanë kaluar; nëse transaksioni anulohet, s'merret as ajo.
     if fee > 0 {
@@ -97,7 +97,7 @@ fn init_config(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
     let [authority, config, treasury, program, program_data, system, ..] = &mut *accounts else {
         return Err(GuardError::NotEnoughAccounts.into());
     };
-    let fee_lamports = parse_fee_ix(data, IX_INIT_CONFIG)?;
+    let (fallback_fee_lamports, fee_usd_micros) = parse_fee_ix(data, IX_INIT_CONFIG)?;
     if system.address().as_array() != &crate::verify::SYSTEM_PROGRAM_ID {
         return Err(GuardError::InvalidSystemProgram.into());
     }
@@ -128,7 +128,8 @@ fn init_config(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) 
         bump,
         admin: authority.address().to_bytes(),
         treasury: treasury.address().to_bytes(),
-        fee_lamports,
+        fallback_fee_lamports,
+        fee_usd_micros,
     };
     write_config(&mut config.try_borrow_mut()?, &cfg);
     Ok(())
@@ -138,7 +139,7 @@ fn update_config(program_id: &Address, accounts: &mut [AccountView], data: &[u8]
     let [admin, config, treasury, new_admin, ..] = &mut *accounts else {
         return Err(GuardError::NotEnoughAccounts.into());
     };
-    let fee_lamports = parse_fee_ix(data, IX_UPDATE_CONFIG)?;
+    let (fallback_fee_lamports, fee_usd_micros) = parse_fee_ix(data, IX_UPDATE_CONFIG)?;
     if !config.owned_by(program_id) {
         return Err(GuardError::InvalidConfigAccount.into());
     }
@@ -150,7 +151,8 @@ fn update_config(program_id: &Address, accounts: &mut [AccountView], data: &[u8]
     check_treasury(treasury)?;
     cfg.admin = new_admin.address().to_bytes();
     cfg.treasury = treasury.address().to_bytes();
-    cfg.fee_lamports = fee_lamports;
+    cfg.fallback_fee_lamports = fallback_fee_lamports;
+    cfg.fee_usd_micros = fee_usd_micros;
     write_config(&mut config.try_borrow_mut()?, &cfg);
     Ok(())
 }

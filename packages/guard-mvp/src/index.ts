@@ -7,3 +7,4 @@ export * from './bounds.js';
 export * from './guard.js';
 export * from './jupiter.js';
 export * from './config.js';
+export * from './price.js';

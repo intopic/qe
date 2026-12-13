@@ -11,6 +11,7 @@ extern crate std;
 
 pub mod error;
 pub mod layout;
+pub mod price;
 pub mod verify;
 
 #[cfg(any(all(target_os = "solana", not(feature = "no-entrypoint")), feature = "entry-check"))]

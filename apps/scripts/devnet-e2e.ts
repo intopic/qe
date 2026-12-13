@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { guardTransaction } from '../../packages/guard-mvp/src/guard';
 import { guardErrorName } from '../../packages/guard-mvp/src/constants';
 import { guardConfigAddress, parseGuardConfig } from '../../packages/guard-mvp/src/config';
+import { parseSolUsdPrice, protectionFeeLamports, SOL_USD_PRICE_ACCOUNT } from '../../packages/guard-mvp/src/price';
 import { armSwitchIx, baitAndSwitchIx, createAtaIdempotentIx, demoAddresses, demoSwapIx, pda } from '../shared/demo-client';
 import { SystemProgram } from '@solana/web3.js';
 
@@ -43,7 +44,16 @@ async function main() {
   const cfgAcct = await conn.getAccountInfo(guardConfigAddress(guardId));
   const cfg = parseGuardConfig(guardId, cfgAcct ? { owner: cfgAcct.owner, data: cfgAcct.data } : null);
   if (!cfg) throw new Error('Konfigurimi i rojes mungon: ekzekuto guard-config më parë');
-  const FEE = cfg.feeLamports;
+  // Çmimi SOL/USD i Pyth që lexon roja; nëse mungon ose është i vjetër, roja merr tarifën rezervë.
+  const priceAcct = await conn.getAccountInfo(SOL_USD_PRICE_ACCOUNT);
+  const price = parseSolUsdPrice(priceAcct ? { owner: priceAcct.owner, data: priceAcct.data } : null, BigInt(Math.floor(Date.now() / 1000)));
+  const FEE = protectionFeeLamports(cfg, price);
+  const priceNote = price
+    ? `Pyth SOL/USD $${(Number(price.price) / 10 ** price.negExp).toFixed(2)} → ${Number(FEE) / 1e9} SOL`
+    : `çmimi i Pyth ${priceAcct ? 'i vjetër/i pavlefshëm' : 'mungon në këtë rrjet'} → tarifa rezervë ${Number(FEE) / 1e9} SOL`;
+  // Çmimi mund të përditësohet mes analizës dhe ekzekutimit: pranohet ±5% ose tarifa rezervë.
+  const feeOk = (paid: bigint, expected?: bigint) =>
+    expected !== undefined && (paid === cfg.fallbackFeeLamports || (paid > 0n && (paid > expected ? paid - expected : expected - paid) * 20n <= expected));
   const feeBal = () => conn.getBalance(cfg.treasury).then(BigInt);
   const guarded = async (ixs: TransactionInstruction[]) => {
     const r = await guardTransaction({ transaction: await build(ixs), userPubkey: user, connection: conn, guardProgramId: guardId, slippageBps: 50 });
@@ -56,7 +66,7 @@ async function main() {
     const r = await guarded([SystemProgram.transfer({ fromPubkey: user, toPubkey: demoAddresses(demoId).vault, lamports: SOL / 20n })]);
     const s = r.guardAttached ? await send(r.guardedTx as VersionedTransaction) : null;
     const fee = (await feeBal()) - f0;
-    row('Test 1: pagesë 0.05 SOL', r.status === 'SAFE' && !!s && !s.err && fee === FEE && r.protectionFee === FEE,
+    row('Test 1: pagesë 0.05 SOL', r.status === 'SAFE' && !!s && !s.err && feeOk(fee, r.protectionFee),
       s ? `${r.status}, tarifë ${Number(fee) / 1e9} SOL, ${link(s.sig)}` : r.status);
   }
   // Test 2: swap 0.1 SOL → 15 Test-USDC (ATA e re herën e parë)
@@ -68,7 +78,7 @@ async function main() {
     const s = r.guardAttached ? await send(r.guardedTx as VersionedTransaction) : null;
     const after = await conn.getTokenAccountBalance(a.userAta!).then((b) => BigInt(b.value.amount)).catch(() => 0n);
     const fee = (await feeBal()) - f0;
-    row('Test 2: swap 0.1 SOL → Test-USDC', r.status === 'SAFE' && !!s && !s.err && after - before === 15_000_000n && fee === FEE,
+    row('Test 2: swap 0.1 SOL → Test-USDC', r.status === 'SAFE' && !!s && !s.err && after - before === 15_000_000n && feeOk(fee, r.protectionFee),
       s ? `${r.status}, +${Number(after - before) / 1e6} Test-USDC, tarifë ${Number(fee) / 1e9} SOL, ${link(s.sig)}` : r.status);
   }
   // Test 3: drainer bait-and-switch → revert SolBalanceBelowFloor
@@ -87,7 +97,7 @@ async function main() {
       `${name ?? JSON.stringify(s.err)}, sulmuesi +${(attAfter - attBefore) / 1e9} SOL, tarifë ${fee} lamports, ${link(s.sig)}`);
   }
 
-  console.log(`## SOL-12 Devnet\n\nRoja: \`${guardId.toBase58()}\` · Demo: \`${demoId.toBase58()}\` · Tarifa: ${Number(FEE) / 1e9} SOL → \`${cfg.treasury.toBase58()}\`\n\n| | Prova | Rezultati |\n|---|---|---|\n${rows.join('\n')}\n`);
+  console.log(`## SOL-12 Devnet\n\nRoja: \`${guardId.toBase58()}\` · Demo: \`${demoId.toBase58()}\` · Tarifa: $${Number(cfg.feeUsdMicros) / 1e6} (${priceNote}) → \`${cfg.treasury.toBase58()}\`\n\n| | Prova | Rezultati |\n|---|---|---|\n${rows.join('\n')}\n`);
   process.exit(failed ? 1 : 0);
 }
 main().catch((e) => {

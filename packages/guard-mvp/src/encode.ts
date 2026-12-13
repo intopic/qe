@@ -2,6 +2,7 @@ import { Buffer } from 'buffer';
 import { PublicKey, TransactionInstruction } from '@solana/web3.js';
 import { MAX_TOKEN_CHECKS, SYSTEM_PROGRAM_ID, SYSVAR_INSTRUCTIONS_ID } from './constants.js';
 import { guardConfigAddress } from './config.js';
+import { SOL_USD_PRICE_ACCOUNT } from './price.js';
 
 export const GF_CHECK_LAST_IX = 1 << 0;
 export const GF_CHECK_USER_SYS_OWNER = 1 << 1;
@@ -33,7 +34,7 @@ export function encodeAssertPostState(a: AssertPostState): Uint8Array {
   out[10] = a.tokenChecks.length;
   a.tokenChecks.forEach((c, i) => {
     const o = 11 + 10 * i;
-    out[o] = i; // llogaria i-të pas 5 llogarive fikse (user, sysvar, config, treasury, system)
+    out[o] = i; // llogaria i-të pas 6 llogarive fikse (user, sysvar, config, treasury, system, çmimi)
     dv.setBigUint64(o + 1, c.minPostAmount, true);
     out[o + 9] = c.flags;
   });
@@ -56,6 +57,7 @@ export function createGuardInstruction(
       { pubkey: guardConfigAddress(programId), isSigner: false, isWritable: false },
       { pubkey: treasury, isSigner: false, isWritable: true },
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: SOL_USD_PRICE_ACCOUNT, isSigner: false, isWritable: false },
       ...a.tokenChecks.map((c) => ({ pubkey: c.account, isSigner: false, isWritable: false })),
     ],
     data: Buffer.from(encodeAssertPostState(a)),

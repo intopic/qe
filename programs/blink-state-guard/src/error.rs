@@ -44,8 +44,10 @@ pub enum GuardError {
     InvalidSystemProgram = 0x1211,
     /// Nënshkruesi nuk është admini (ose upgrade authority për inicializimin).
     UnauthorizedAdmin = 0x1212,
-    /// Tarifa e kërkuar është mbi `MAX_FEE_LAMPORTS`.
+    /// Tarifa e kërkuar është mbi `MAX_FEE_LAMPORTS` ose `MAX_FEE_USD_MICROS`.
     FeeTooHigh = 0x1213,
+    /// Llogaria e çmimit nuk është llogaria zyrtare SOL/USD e Pyth.
+    InvalidPriceAccount = 0x1214,
 }
 
 impl From<GuardError> for ProgramError {
